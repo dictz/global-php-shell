@@ -13,12 +13,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
-import android.provider.DocumentsContract
-import android.provider.MediaStore
 import android.provider.OpenableColumns
-import android.provider.Settings
-import android.system.Os
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -29,7 +24,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 class MainActivity : BaseWebViewActivity() {
@@ -38,7 +39,6 @@ class MainActivity : BaseWebViewActivity() {
     private var currentUrl: String? = null
     private var allowExternalLinks: Boolean = true
     private var clearHistoryOnNextFinish: Boolean = false
-    private var waitingForStoragePermission: Boolean = false
 
     private var pendingProcessText: String? = null
     private var pendingOpenGpsFile: GpsFilePayload? = null
@@ -50,32 +50,28 @@ class MainActivity : BaseWebViewActivity() {
         val size: Long
     )
 
-    private val folderPickerLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri ->
-        if (treeUri != null) {
-            val resolved = resolveTreeUriToPath(treeUri)
-            if (!resolved.isNullOrBlank() && File(resolved).isDirectory) {
-                if (ensureMyAppScaffold(resolved)) {
-                    ShellService.saveRootPath(this, resolved)
-                    setComponentEnabled("dev.globalphpshell.HtmlViewerActivity", true)
-                    setComponentEnabled("dev.globalphpshell.OpenGpsAlias", true)
-                    startShellService(resolved, restart = true)
-                } else {
-                    showFolderErrorDialog("Could not create myapp/app.php in the selected folder.")
-                }
-            } else {
-                showFolderErrorDialog("Could not resolve selected folder to a direct file path.")
-            }
-        } else if (ShellService.getSavedRootPath(this).isNullOrBlank()) {
-            showFolderErrorDialog("A project root folder is required to start the local PHP server.")
+    private val importZipLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { zipUri ->
+        if (zipUri != null) {
+            performZipImport(zipUri)
+        } else if (!ShellService.isWorkspaceInitialized(this)) {
+            showFirstRunSetupDialog()
+        }
+    }
+
+    private val exportZipLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { targetUri ->
+        if (targetUri != null) {
+            performZipExport(targetUri)
         }
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
-        ensureStorageAndFolder()
+        handleStartupFlow(intent)
     }
 
     private val shellReceiver = object : BroadcastReceiver() {
@@ -138,14 +134,13 @@ class MainActivity : BaseWebViewActivity() {
         handleIncomingProcessText(intent)
         handleIncomingViewIntent(intent)
 
-        val forcePick = shouldPickFolder(intent)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            ensureStorageAndFolder(forcePick)
+            handleStartupFlow(intent)
         }
     }
 
@@ -154,17 +149,7 @@ class MainActivity : BaseWebViewActivity() {
         setIntent(intent)
         handleIncomingProcessText(intent)
         handleIncomingViewIntent(intent)
-        if (shouldPickFolder(intent)) {
-            ensureStorageAndFolder(forcePick = true)
-        }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        if (waitingForStoragePermission && hasStorageAccess()) {
-            waitingForStoragePermission = false
-            ensureStorageAndFolder(forcePick = shouldPickFolder(intent))
-        }
+        handleStartupFlow(intent)
     }
 
     override fun onDestroy() {
@@ -310,11 +295,8 @@ class MainActivity : BaseWebViewActivity() {
                     if (!reloadUrl.isNullOrBlank()) {
                         clearHistoryOnNextFinish = true
                         recreated.loadUrl(reloadUrl)
-                    } else {
-                        val saved = ShellService.getSavedRootPath(this@MainActivity)
-                        if (!saved.isNullOrBlank()) {
-                            startShellService(saved, restart = false)
-                        }
+                    } else if (ShellService.isWorkspaceInitialized(this@MainActivity)) {
+                        startShellService(restart = false)
                     }
                     Toast.makeText(
                         this@MainActivity,
@@ -327,13 +309,127 @@ class MainActivity : BaseWebViewActivity() {
         }
     }
 
+    private fun handleStartupFlow(incoming: Intent?) {
+        val shortcutAction = incoming?.getStringExtra(ShellService.EXTRA_SHORTCUT_ACTION)
+        incoming?.removeExtra(ShellService.EXTRA_SHORTCUT_ACTION)
+
+        when (shortcutAction) {
+            "import_zip" -> {
+                launchImportZipPicker()
+                return
+            }
+            "export_zip" -> {
+                if (!ShellService.isWorkspaceInitialized(this)) {
+                    ensureDefaultProjectScaffold()
+                    ShellService.setWorkspaceInitialized(this, true)
+                }
+                startShellService(restart = false)
+                launchExportZipPicker()
+                return
+            }
+        }
+
+        if (!ShellService.isWorkspaceInitialized(this)) {
+            updateExternalEntryPoints(hasRoot = false, gpsMenu = false)
+            showFirstRunSetupDialog()
+        } else {
+            setComponentEnabled("dev.globalphpshell.HtmlViewerActivity", true)
+            setComponentEnabled("dev.globalphpshell.OpenGpsAlias", true)
+            startShellService(restart = false)
+        }
+    }
+
+    private fun showFirstRunSetupDialog() {
+        if (isFinishing || isDestroyed) return
+        AlertDialog.Builder(this)
+            .setTitle("Global PHP Shell")
+            .setMessage("Select a ZIP archive to extract into the internal workspace, or start with a default project.")
+            .setCancelable(false)
+            .setPositiveButton("Import from ZIP") { _, _ ->
+                launchImportZipPicker()
+            }
+            .setNegativeButton("Default project") { _, _ ->
+                if (ensureDefaultProjectScaffold()) {
+                    ShellService.setWorkspaceInitialized(this, true)
+                    setComponentEnabled("dev.globalphpshell.HtmlViewerActivity", true)
+                    setComponentEnabled("dev.globalphpshell.OpenGpsAlias", true)
+                    startShellService(restart = true)
+                } else {
+                    showInlineError("Could not initialize default project in internal workspace.")
+                }
+            }
+            .show()
+    }
+
+    private fun launchImportZipPicker() {
+        importZipLauncher.launch(
+            arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")
+        )
+    }
+
+    private fun launchExportZipPicker() {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+        val safeTitle = currentTitle.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "workspace" }
+        exportZipLauncher.launch("${safeTitle}_$stamp.zip")
+    }
+
+    private fun performZipImport(zipUri: Uri) {
+        showToast("Importing ZIP archive...")
+        startService(Intent(this, ShellService::class.java).setAction(ShellService.ACTION_STOP))
+
+        ioExecutor.execute {
+            val workspace = ShellService.getWorkspaceDir(this)
+            val result = WorkspaceZipManager.importZipToWorkspace(this, zipUri, workspace)
+            mainHandler.post {
+                result.onSuccess {
+                    ShellService.setWorkspaceInitialized(this, true)
+                    setComponentEnabled("dev.globalphpshell.HtmlViewerActivity", true)
+                    setComponentEnabled("dev.globalphpshell.OpenGpsAlias", true)
+                    showToast("ZIP imported successfully")
+                    startShellService(restart = true)
+                }.onFailure { err ->
+                    val msg = err.message ?: "Failed to import ZIP archive"
+                    if (!ShellService.isWorkspaceInitialized(this)) {
+                        AlertDialog.Builder(this)
+                            .setTitle("Import Failed")
+                            .setMessage(msg)
+                            .setPositiveButton("Try again") { _, _ -> launchImportZipPicker() }
+                            .setNegativeButton("Default project") { _, _ ->
+                                ensureDefaultProjectScaffold()
+                                ShellService.setWorkspaceInitialized(this, true)
+                                startShellService(restart = true)
+                            }
+                            .show()
+                    } else {
+                        showToast("Import failed: $msg")
+                        startShellService(restart = true)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun performZipExport(targetUri: Uri) {
+        showToast("Exporting workspace to ZIP...")
+        ioExecutor.execute {
+            val workspace = ShellService.getWorkspaceDir(this)
+            val result = WorkspaceZipManager.exportWorkspaceToZip(this, workspace, targetUri)
+            mainHandler.post {
+                result.onSuccess {
+                    showToast("Exported to ZIP successfully")
+                }.onFailure { err ->
+                    showToast("Export failed: ${err.message ?: "Unknown error"}")
+                }
+            }
+        }
+    }
+
     private fun handleIncomingProcessText(incoming: Intent?) {
         val text = incoming?.getStringExtra(ProcessTextActivity.EXTRA_GPS_PROCESS_TEXT) ?: return
         incoming.removeExtra(ProcessTextActivity.EXTRA_GPS_PROCESS_TEXT)
         if (text.isEmpty()) return
 
-        val savedRoot = ShellService.getSavedRootPath(this)
-        if (savedRoot.isNullOrBlank() || !File(savedRoot).isDirectory) {
+        if (!ShellService.isWorkspaceInitialized(this)) {
             pendingProcessText = null
             return
         }
@@ -351,31 +447,68 @@ class MainActivity : BaseWebViewActivity() {
         val uri = incoming.data ?: return
         incoming.data = null
 
-        val savedRoot = ShellService.getSavedRootPath(this)
-        if (savedRoot.isNullOrBlank() || !File(savedRoot).isDirectory) {
+        if (!ShellService.isWorkspaceInitialized(this)) {
             pendingOpenGpsFile = null
             return
         }
 
-        val displayName = resolveUriDisplayName(uri)
-        val filePath = resolveContentOrFileUriToPath(uri)
+        val rawName = resolveUriDisplayName(uri).ifBlank { "shared_file" }
+        val safeName = sanitizeFileName(rawName)
 
-        if (filePath.isNullOrBlank()) {
-            showToast("Unable to resolve local file path")
-            return
+        ioExecutor.execute {
+            val copiedFile = copyIncomingUriToInbox(uri, safeName)
+            if (copiedFile == null || !copiedFile.isFile) {
+                showToast("Unable to copy incoming file to workspace/inbox")
+                return@execute
+            }
+
+            val payload = GpsFilePayload(
+                path = copiedFile.absolutePath,
+                name = copiedFile.name,
+                size = copiedFile.length()
+            )
+
+            mainHandler.post {
+                val wv = webView
+                if (isLocalPageLoaded && wv != null && wv.url?.startsWith("http://127.0.0.1:") == true) {
+                    dispatchOpenGpsEvent(wv, payload)
+                } else {
+                    pendingOpenGpsFile = payload
+                }
+            }
         }
+    }
 
-        val fileObj = File(filePath)
-        val finalName = displayName.ifBlank { fileObj.name }
-        val fileSize = if (fileObj.isFile) fileObj.length() else queryUriSize(uri)
-        val payload = GpsFilePayload(path = filePath, name = finalName, size = fileSize)
+    private fun copyIncomingUriToInbox(uri: Uri, safeName: String): File? {
+        return runCatching {
+            val workspace = ShellService.getWorkspaceDir(this)
+            val inboxDir = File(workspace, "inbox").apply { mkdirs() }
+            val targetFile = File(inboxDir, safeName)
 
-        val wv = webView
-        if (isLocalPageLoaded && wv != null && wv.url?.startsWith("http://127.0.0.1:") == true) {
-            dispatchOpenGpsEvent(wv, payload)
-        } else {
-            pendingOpenGpsFile = payload
-        }
+            if (targetFile.exists()) {
+                targetFile.delete()
+            }
+
+            val input = if (uri.scheme.equals("file", ignoreCase = true)) {
+                val srcPath = uri.path ?: return null
+                FileInputStream(File(srcPath))
+            } else {
+                contentResolver.openInputStream(uri) ?: return null
+            }
+
+            BufferedInputStream(input).use { bis ->
+                BufferedOutputStream(FileOutputStream(targetFile)).use { bos ->
+                    bis.copyTo(bos)
+                }
+            }
+            targetFile
+        }.getOrNull()
+    }
+
+    private fun sanitizeFileName(name: String): String {
+        val base = name.substringAfterLast('/').substringAfterLast('\\').trim()
+        val cleaned = base.replace(Regex("[\\x00-\\x1F\\\\/:*?\"<>|]"), "_")
+        return if (cleaned.isBlank() || cleaned == "." || cleaned == "..") "incoming_file" else cleaned
     }
 
     private fun dispatchProcessTextEvent(view: WebView, text: String) {
@@ -444,67 +577,9 @@ class MainActivity : BaseWebViewActivity() {
         }
     }
 
-    private fun shouldPickFolder(intent: Intent?): Boolean {
-        if (intent == null) return false
-        if (intent.getBooleanExtra(ShellService.EXTRA_PICK_FOLDER, false)) return true
-        return intent.getStringExtra(ShellService.EXTRA_PICK_FOLDER)?.equals("true", ignoreCase = true) == true
-    }
-
-    private fun hasStorageAccess(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Environment.isExternalStorageManager()
-        } else {
-            ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.WRITE_EXTERNAL_STORAGE
-            ) == PackageManager.PERMISSION_GRANTED
-        }
-    }
-
-    private fun ensureStorageAndFolder(forcePick: Boolean = false) {
-        if (!hasStorageAccess()) {
-            waitingForStoragePermission = true
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                runCatching {
-                    val req = Intent(
-                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                        Uri.parse("package:$packageName")
-                    )
-                    startActivity(req)
-                }.onFailure {
-                    startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-                }
-            } else {
-                requestPermissions(
-                    arrayOf(
-                        Manifest.permission.READ_EXTERNAL_STORAGE,
-                        Manifest.permission.WRITE_EXTERNAL_STORAGE
-                    ),
-                    2001
-                )
-            }
-            return
-        }
-
-        val saved = ShellService.getSavedRootPath(this)
-        if (forcePick || saved.isNullOrBlank() || !File(saved).isDirectory) {
-            pendingProcessText = null
-            pendingOpenGpsFile = null
-            updateExternalEntryPoints(hasRoot = false, gpsMenu = false)
-            intent?.removeExtra(ShellService.EXTRA_PICK_FOLDER)
-            folderPickerLauncher.launch(null)
-        } else {
-            setComponentEnabled("dev.globalphpshell.HtmlViewerActivity", true)
-            setComponentEnabled("dev.globalphpshell.OpenGpsAlias", true)
-            ensureMyAppScaffold(saved)
-            startShellService(saved, restart = false)
-        }
-    }
-
-    private fun startShellService(rootPath: String, restart: Boolean) {
+    private fun startShellService(restart: Boolean) {
         val svc = Intent(this, ShellService::class.java).apply {
             action = if (restart) ShellService.ACTION_RESTART else ShellService.ACTION_START
-            putExtra(ShellService.EXTRA_ROOT_DIR, rootPath)
         }
         ContextCompat.startForegroundService(this, svc)
     }
@@ -582,18 +657,6 @@ class MainActivity : BaseWebViewActivity() {
         ensureBaseWebView().loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
     }
 
-    private fun showFolderErrorDialog(message: String) {
-        if (isFinishing || isDestroyed) return
-        AlertDialog.Builder(this)
-            .setTitle("Project Folder")
-            .setMessage(message)
-            .setPositiveButton("Choose folder") { _, _ ->
-                folderPickerLauncher.launch(null)
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
     private fun resolveUriDisplayName(uri: Uri): String {
         if (uri.scheme.equals("content", ignoreCase = true)) {
             val queried = runCatching {
@@ -606,111 +669,10 @@ class MainActivity : BaseWebViewActivity() {
         return uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: ""
     }
 
-    private fun queryUriSize(uri: Uri): Long {
-        if (uri.scheme.equals("content", ignoreCase = true)) {
-            val queried = runCatching {
-                contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
-                    if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else -1L
-                } ?: -1L
-            }.getOrDefault(-1L)
-            if (queried >= 0L) return queried
-        }
-        return 0L
-    }
-
-    private fun resolveContentOrFileUriToPath(uri: Uri): String? {
-        if (uri.scheme.equals("file", ignoreCase = true)) {
-            return uri.path
-        }
-
-        if (DocumentsContract.isDocumentUri(this, uri)) {
-            val authority = uri.authority.orEmpty()
-            val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull().orEmpty()
-            if (authority == "com.android.externalstorage.documents") {
-                val parts = docId.split(":", limit = 2)
-                val volume = parts.getOrNull(0)
-                val rel = parts.getOrNull(1)?.trimStart('/') ?: ""
-                if (!volume.isNullOrBlank()) {
-                    return if (volume.equals("primary", ignoreCase = true)) {
-                        val base = Environment.getExternalStorageDirectory().absolutePath
-                        if (rel.isEmpty()) base else "$base/$rel"
-                    } else {
-                        File("/storage/$volume", rel).absolutePath
-                    }
-                }
-            } else if (authority == "com.android.providers.downloads.documents") {
-                if (docId.startsWith("raw:")) {
-                    return docId.removePrefix("raw:")
-                }
-            } else if (authority == "com.android.providers.media.documents") {
-                val parts = docId.split(":", limit = 2)
-                val id = parts.getOrNull(1)
-                if (!id.isNullOrBlank()) {
-                    val mediaUri = MediaStore.Files.getContentUri("external")
-                    val fromMedia = queryDataColumn(mediaUri, "_id=?", arrayOf(id))
-                    if (!fromMedia.isNullOrBlank()) return fromMedia
-                }
-            }
-        }
-
-        val directData = queryDataColumn(uri, null, null)
-        if (!directData.isNullOrBlank() && File(directData).exists()) {
-            return directData
-        }
-
-        val fdPath = runCatching {
-            contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                val link = Os.readlink("/proc/self/fd/${pfd.fd}")
-                if (link.startsWith("/") && File(link).exists()) link else null
-            }
-        }.getOrNull()
-        if (!fdPath.isNullOrBlank()) {
-            return fdPath
-        }
-
-        val path = uri.path ?: return null
-        val storageIdx = path.indexOf("/storage/")
-        if (storageIdx >= 0) {
-            val candidate = File(path.substring(storageIdx))
-            if (candidate.exists()) return candidate.absolutePath
-        }
-        val rootIdx = path.indexOf("/root/")
-        if (rootIdx >= 0) {
-            val candidate = File(path.substring(rootIdx + "/root".length))
-            if (candidate.exists()) return candidate.absolutePath
-        }
-        return null
-    }
-
-    private fun queryDataColumn(uri: Uri, selection: String?, selectionArgs: Array<String>?): String? {
+    private fun ensureDefaultProjectScaffold(): Boolean {
         return runCatching {
-            contentResolver.query(uri, arrayOf("_data"), selection, selectionArgs, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex("_data")
-                    if (idx >= 0) cursor.getString(idx) else null
-                } else {
-                    null
-                }
-            }
-        }.getOrNull()
-    }
-
-    private fun resolveTreeUriToPath(treeUri: Uri): String? {
-        val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return null
-        val parts = docId.split(":", limit = 2)
-        val volume = parts.getOrNull(0) ?: return null
-        val rel = parts.getOrNull(1)?.trimStart('/') ?: ""
-        if (volume.equals("primary", ignoreCase = true)) {
-            val base = Environment.getExternalStorageDirectory().absolutePath
-            return if (rel.isEmpty()) base else "$base/$rel"
-        }
-        val candidate = File("/storage/$volume", rel)
-        return candidate.absolutePath
-    }
-
-    private fun ensureMyAppScaffold(rootPath: String): Boolean {
-        return runCatching {
-            val myAppDir = File(rootPath, "myapp")
+            val workspace = ShellService.getWorkspaceDir(this)
+            val myAppDir = File(workspace, "myapp")
             if (!myAppDir.exists() && !myAppDir.mkdirs()) {
                 return false
             }
