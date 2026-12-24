@@ -1,17 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
-<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+<shortcuts xmlns:android="http://android.com">
     <shortcut
-        android:shortcutId="choose_folder"
+        android:shortcutId="import_zip"
         android:enabled="true"
-        android:shortcutShortLabel="@string/shortcut_choose_folder_short"
-        android:shortcutLongLabel="@string/shortcut_choose_folder_long">
+        android:shortcutShortLabel="@string/shortcut_import_zip_short"
+        android:shortcutLongLabel="@string/shortcut_import_zip_long">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="dev.globalphpshell"
             android:targetClass="dev.globalphpshell.MainActivity">
             <extra
-                android:name="extra_pick_folder"
-                android:value="true" />
+                android:name="extra_shortcut_action"
+                android:value="import_zip" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="export_zip"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/shortcut_export_zip_short"
+        android:shortcutLongLabel="@string/shortcut_export_zip_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="dev.globalphpshell"
+            android:targetClass="dev.globalphpshell.MainActivity">
+            <extra
+                android:name="extra_shortcut_action"
+                android:value="export_zip" />
         </intent>
     </shortcut>
 </shortcuts>
