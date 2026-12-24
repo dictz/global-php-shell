@@ -80,6 +80,12 @@ class ShellService : Service() {
                 shutdownAndExit()
                 return START_NOT_STICKY
             }
+            ACTION_STOP -> {
+                isStopping.set(true)
+                stopPhpProcess()
+                activePort = 0
+                return START_NOT_STICKY
+            }
             ACTION_TOGGLE_WAKELOCK -> {
                 toggleWakeLock()
                 updateNotification()
@@ -92,24 +98,18 @@ class ShellService : Service() {
                 return START_STICKY
             }
             ACTION_RESTART -> {
-                val root = intent.getStringExtra(EXTRA_ROOT_DIR) ?: getSavedRootPath(this)
-                if (!root.isNullOrBlank()) {
-                    saveRootPath(this, root)
-                    isStopping.set(false)
-                    consecutiveRestarts.set(0)
-                    startForeground(NOTIFICATION_ID, buildNotification(activeConfig?.title ?: "MyApp"))
-                    worker.execute { launchServer(root, forceRestart = true) }
-                }
+                val root = getWorkspaceDir(this).absolutePath
+                isStopping.set(false)
+                consecutiveRestarts.set(0)
+                startForeground(NOTIFICATION_ID, buildNotification(activeConfig?.title ?: "MyApp"))
+                worker.execute { launchServer(root, forceRestart = true) }
                 return START_STICKY
             }
             ACTION_START -> {
-                val root = intent.getStringExtra(EXTRA_ROOT_DIR) ?: getSavedRootPath(this)
-                if (!root.isNullOrBlank()) {
-                    saveRootPath(this, root)
-                    isStopping.set(false)
-                    startForeground(NOTIFICATION_ID, buildNotification(activeConfig?.title ?: "MyApp"))
-                    worker.execute { launchServer(root, forceRestart = false) }
-                }
+                val root = getWorkspaceDir(this).absolutePath
+                isStopping.set(false)
+                startForeground(NOTIFICATION_ID, buildNotification(activeConfig?.title ?: "MyApp"))
+                worker.execute { launchServer(root, forceRestart = false) }
                 return START_STICKY
             }
         }
@@ -125,9 +125,9 @@ class ShellService : Service() {
     }
 
     private fun launchServer(rootPath: String, forceRestart: Boolean) {
-        val rootDir = File(rootPath)
+        val rootDir = File(rootPath).apply { mkdirs() }
         if (!rootDir.isDirectory) {
-            sendError(rootDir, "Selected root folder does not exist: $rootPath")
+            sendError(rootDir, "Internal workspace directory could not be created: $rootPath")
             return
         }
 
@@ -159,13 +159,13 @@ class ShellService : Service() {
 
         val docRoot = resolveDocRoot(rootDir, config.dir)
         if (docRoot == null || !docRoot.isDirectory) {
-            sendError(rootDir, "Project directory '${config.dir}' not found inside $rootPath")
+            sendError(rootDir, "Project directory '${config.dir}' not found inside workspace")
             return
         }
 
         val entryFile = File(docRoot, config.entryFilePath)
         if (!entryFile.isFile) {
-            sendError(rootDir, "Entry file '${config.entryFilePath}' not found inside ${docRoot.absolutePath}")
+            sendError(rootDir, "Entry file '${config.entryFilePath}' not found inside ${config.dir}")
             return
         }
 
@@ -325,7 +325,6 @@ class ShellService : Service() {
             start()
         }
     }
-
 
     private fun waitForHttp(
         proc: Process,
@@ -771,6 +770,7 @@ class ShellService : Service() {
     companion object {
         const val ACTION_START = "dev.globalphpshell.ACTION_START"
         const val ACTION_RESTART = "dev.globalphpshell.ACTION_RESTART"
+        const val ACTION_STOP = "dev.globalphpshell.ACTION_STOP"
         const val ACTION_EXIT = "dev.globalphpshell.ACTION_EXIT"
         const val ACTION_TOGGLE_WAKELOCK = "dev.globalphpshell.ACTION_TOGGLE_WAKELOCK"
         const val ACTION_RESTORE_NOTIFICATION = "dev.globalphpshell.ACTION_RESTORE_NOTIFICATION"
@@ -779,10 +779,9 @@ class ShellService : Service() {
         const val ACTION_SERVER_ERROR = "dev.globalphpshell.ACTION_SERVER_ERROR"
         const val ACTION_CLOSE_APP = "dev.globalphpshell.ACTION_CLOSE_APP"
 
-        const val EXTRA_ROOT_DIR = "extra_root_dir"
         const val EXTRA_PORT = "extra_port"
         const val EXTRA_ERROR = "extra_error"
-        const val EXTRA_PICK_FOLDER = "extra_pick_folder"
+        const val EXTRA_SHORTCUT_ACTION = "extra_shortcut_action"
         const val EXTRA_ALLOW_EXTERNAL_LINKS = "extra_allow_external_links"
         const val EXTRA_GPS_MENU = "extra_gps_menu"
 
@@ -790,19 +789,34 @@ class ShellService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val MAX_AUTO_RESTARTS = 3
         private const val PREFS_NAME = "global_php_shell_prefs"
-        private const val KEY_ROOT_PATH = "root_path"
+        private const val KEY_WORKSPACE_INITIALIZED = "workspace_initialized"
 
-        fun getSavedRootPath(context: Context): String? {
-            return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(KEY_ROOT_PATH, null)
+        fun getWorkspaceDir(context: Context): File {
+            return File(context.filesDir, "workspace").apply { mkdirs() }
         }
 
-        fun saveRootPath(context: Context, path: String) {
+        fun getSavedRootPath(context: Context): String {
+            return getWorkspaceDir(context).absolutePath
+        }
+
+        fun isWorkspaceInitialized(context: Context): Boolean {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (prefs.getBoolean(KEY_WORKSPACE_INITIALIZED, false)) {
+                return true
+            }
+            val ws = getWorkspaceDir(context)
+            val hasFiles = ws.listFiles()?.isNotEmpty() == true
+            if (hasFiles) {
+                setWorkspaceInitialized(context, true)
+            }
+            return hasFiles
+        }
+
+        fun setWorkspaceInitialized(context: Context, initialized: Boolean) {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
-                .putString(KEY_ROOT_PATH, path)
+                .putBoolean(KEY_WORKSPACE_INITIALIZED, initialized)
                 .apply()
         }
     }
 }
-
