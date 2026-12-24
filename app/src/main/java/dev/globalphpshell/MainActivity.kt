@@ -40,8 +40,8 @@ class MainActivity : BaseWebViewActivity() {
     private var allowExternalLinks: Boolean = true
     private var clearHistoryOnNextFinish: Boolean = false
 
-    private var pendingProcessText: String? = null
-    private var pendingOpenGpsFile: GpsFilePayload? = null
+    private val pendingProcessTexts = mutableListOf<String>()
+    private val pendingOpenGpsFiles = mutableListOf<GpsFilePayload>()
     private var isLocalPageLoaded: Boolean = false
 
     private data class GpsFilePayload(
@@ -89,15 +89,25 @@ class MainActivity : BaseWebViewActivity() {
                     updateExternalEntryPoints(hasRoot = true, gpsMenu = gpsMenu)
 
                     if (port > 0) {
+                        val url = "http://127.0.0.1:$port/$entry"
+                        val alreadyLoadedSameUrl = isLocalPageLoaded &&
+                            currentPort == port &&
+                            currentEntry == entry &&
+                            webView?.url?.startsWith(url) == true
+
                         currentPort = port
                         currentEntry = entry
                         currentTitle = title
                         setTaskDescription(ActivityManager.TaskDescription(title))
-                        val url = "http://127.0.0.1:$port/$entry"
-                        currentUrl = url
-                        clearHistoryOnNextFinish = true
-                        isLocalPageLoaded = false
-                        ensureBaseWebView().loadUrl(url)
+
+                        if (!alreadyLoadedSameUrl) {
+                            currentUrl = url
+                            clearHistoryOnNextFinish = true
+                            isLocalPageLoaded = false
+                            ensureBaseWebView().loadUrl(url)
+                        } else {
+                            flushPendingEventsToWebView(ensureBaseWebView())
+                        }
                     }
                 }
                 ShellService.ACTION_SERVER_ERROR -> {
@@ -149,7 +159,13 @@ class MainActivity : BaseWebViewActivity() {
         setIntent(intent)
         handleIncomingProcessText(intent)
         handleIncomingViewIntent(intent)
-        handleStartupFlow(intent)
+
+        val shortcutAction = intent.getStringExtra(ShellService.EXTRA_SHORTCUT_ACTION)
+        if (!shortcutAction.isNullOrEmpty() || !ShellService.isWorkspaceInitialized(this)) {
+            handleStartupFlow(intent)
+        } else if (currentPort == 0) {
+            startShellService(restart = false)
+        }
     }
 
     override fun onDestroy() {
@@ -264,15 +280,8 @@ class MainActivity : BaseWebViewActivity() {
                         clearHistoryOnNextFinish = false
                         view?.clearHistory()
                     }
-                    val textToDeliver = pendingProcessText
-                    if (textToDeliver != null && view != null) {
-                        pendingProcessText = null
-                        dispatchProcessTextEvent(view, textToDeliver)
-                    }
-                    val gpsToDeliver = pendingOpenGpsFile
-                    if (gpsToDeliver != null && view != null) {
-                        pendingOpenGpsFile = null
-                        dispatchOpenGpsEvent(view, gpsToDeliver)
+                    if (view != null) {
+                        flushPendingEventsToWebView(view)
                     }
                 }
             }
@@ -424,13 +433,32 @@ class MainActivity : BaseWebViewActivity() {
         }
     }
 
+    private fun flushPendingEventsToWebView(view: WebView) {
+        mainHandler.postDelayed({
+            if (!isLocalPageLoaded) return@postDelayed
+            val texts = synchronized(pendingProcessTexts) {
+                pendingProcessTexts.toList().also { pendingProcessTexts.clear() }
+            }
+            for (t in texts) {
+                dispatchProcessTextEvent(view, t)
+            }
+
+            val files = synchronized(pendingOpenGpsFiles) {
+                pendingOpenGpsFiles.toList().also { pendingOpenGpsFiles.clear() }
+            }
+            for (f in files) {
+                dispatchOpenGpsEvent(view, f)
+            }
+        }, 150L)
+    }
+
     private fun handleIncomingProcessText(incoming: Intent?) {
         val text = incoming?.getStringExtra(ProcessTextActivity.EXTRA_GPS_PROCESS_TEXT) ?: return
         incoming.removeExtra(ProcessTextActivity.EXTRA_GPS_PROCESS_TEXT)
         if (text.isEmpty()) return
 
         if (!ShellService.isWorkspaceInitialized(this)) {
-            pendingProcessText = null
+            synchronized(pendingProcessTexts) { pendingProcessTexts.clear() }
             return
         }
 
@@ -438,7 +466,7 @@ class MainActivity : BaseWebViewActivity() {
         if (isLocalPageLoaded && wv != null && wv.url?.startsWith("http://127.0.0.1:") == true) {
             dispatchProcessTextEvent(wv, text)
         } else {
-            pendingProcessText = text
+            synchronized(pendingProcessTexts) { pendingProcessTexts.add(text) }
         }
     }
 
@@ -448,15 +476,42 @@ class MainActivity : BaseWebViewActivity() {
         incoming.data = null
 
         if (!ShellService.isWorkspaceInitialized(this)) {
-            pendingOpenGpsFile = null
+            synchronized(pendingOpenGpsFiles) { pendingOpenGpsFiles.clear() }
             return
         }
 
         val rawName = resolveUriDisplayName(uri).ifBlank { "shared_file" }
         val safeName = sanitizeFileName(rawName)
 
+        val openedStream = runCatching {
+            if (uri.scheme.equals("file", ignoreCase = true)) {
+                uri.path?.let { FileInputStream(File(it)) }
+            } else {
+                contentResolver.openInputStream(uri)
+            }
+        }.getOrNull()
+
+        if (openedStream == null) {
+            showToast("Unable to open incoming file URI")
+            return
+        }
+
         ioExecutor.execute {
-            val copiedFile = copyIncomingUriToInbox(uri, safeName)
+            val copiedFile = runCatching {
+                val workspace = ShellService.getWorkspaceDir(this)
+                val inboxDir = File(workspace, "inbox").apply { mkdirs() }
+                val targetFile = File(inboxDir, safeName)
+                if (targetFile.exists()) {
+                    targetFile.delete()
+                }
+                BufferedInputStream(openedStream).use { bis ->
+                    BufferedOutputStream(FileOutputStream(targetFile)).use { bos ->
+                        bis.copyTo(bos)
+                    }
+                }
+                targetFile
+            }.getOrNull()
+
             if (copiedFile == null || !copiedFile.isFile) {
                 showToast("Unable to copy incoming file to workspace/inbox")
                 return@execute
@@ -473,36 +528,10 @@ class MainActivity : BaseWebViewActivity() {
                 if (isLocalPageLoaded && wv != null && wv.url?.startsWith("http://127.0.0.1:") == true) {
                     dispatchOpenGpsEvent(wv, payload)
                 } else {
-                    pendingOpenGpsFile = payload
+                    synchronized(pendingOpenGpsFiles) { pendingOpenGpsFiles.add(payload) }
                 }
             }
         }
-    }
-
-    private fun copyIncomingUriToInbox(uri: Uri, safeName: String): File? {
-        return runCatching {
-            val workspace = ShellService.getWorkspaceDir(this)
-            val inboxDir = File(workspace, "inbox").apply { mkdirs() }
-            val targetFile = File(inboxDir, safeName)
-
-            if (targetFile.exists()) {
-                targetFile.delete()
-            }
-
-            val input = if (uri.scheme.equals("file", ignoreCase = true)) {
-                val srcPath = uri.path ?: return null
-                FileInputStream(File(srcPath))
-            } else {
-                contentResolver.openInputStream(uri) ?: return null
-            }
-
-            BufferedInputStream(input).use { bis ->
-                BufferedOutputStream(FileOutputStream(targetFile)).use { bos ->
-                    bis.copyTo(bos)
-                }
-            }
-            targetFile
-        }.getOrNull()
     }
 
     private fun sanitizeFileName(name: String): String {
@@ -515,6 +544,7 @@ class MainActivity : BaseWebViewActivity() {
         val quoted = JSONObject.quote(text)
         val js = """
             (function() {
+                window.__gpsLastProcessText = $quoted;
                 var ev = new Event('gpsProcessText');
                 ev.text = $quoted;
                 window.dispatchEvent(ev);
@@ -528,10 +558,12 @@ class MainActivity : BaseWebViewActivity() {
         val quotedName = JSONObject.quote(payload.name)
         val js = """
             (function() {
+                var item = { path: $quotedPath, name: $quotedName, size: ${payload.size} };
+                window.__gpsLastOpenFile = item;
                 var ev = new Event('gpsOpenFile');
-                ev.path = $quotedPath;
-                ev.name = $quotedName;
-                ev.size = ${payload.size};
+                ev.path = item.path;
+                ev.name = item.name;
+                ev.size = item.size;
                 window.dispatchEvent(ev);
             })();
         """.trimIndent()
