@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Global PHP Shell</string>
-    <string name="shortcut_choose_folder_short">Choose folder</string>
-    <string name="shortcut_choose_folder_long">Choose project root folder</string>
+    <string name="shortcut_import_zip_short">Import from ZIP</string>
+    <string name="shortcut_import_zip_long">Import project from ZIP archive</string>
+    <string name="shortcut_export_zip_short">Export to ZIP</string>
+    <string name="shortcut_export_zip_long">Export project to ZIP archive</string>
 </resources>
