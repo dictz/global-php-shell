@@ -624,9 +624,6 @@ class ShellService : Service() {
     }
 
     private fun extractPid(proc: Process): Int {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            runCatching { return proc.pid().toInt() }
-        }
         return runCatching {
             val field = proc.javaClass.getDeclaredField("pid")
             field.isAccessible = true
