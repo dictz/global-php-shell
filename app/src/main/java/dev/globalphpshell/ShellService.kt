@@ -172,6 +172,7 @@ class ShellService : Service() {
         val tmpDir = File(cacheDir, "php_tmp").apply { mkdirs() }
         val userPhpIni = ensureUserPhpIni(rootDir, tmpDir)
         val routerFile = ensureRouterScript(tmpDir)
+        val caBundle = ensureCaBundle(tmpDir)
 
         val bindHost = if (config.lan) "0.0.0.0" else "127.0.0.1"
         val chosenPort = choosePort(config.port)
@@ -192,9 +193,21 @@ class ShellService : Service() {
             "-d", "opcache.enable_cli=0",
             "-d", "opcache.lockfile_path=${tmpDir.absolutePath}",
             "-d", "extension_dir=${applicationInfo.nativeLibraryDir}",
-            "-d", "extension=libphp_gd.so",
-            "-S", "$bindHost:$chosenPort",
-            "-t", docRoot.absolutePath
+            "-d", "extension=libphp_gd.so"
+        )
+        if (caBundle != null) {
+            cmd.addAll(
+                listOf(
+                    "-d", "openssl.cafile=${caBundle.absolutePath}",
+                    "-d", "curl.cainfo=${caBundle.absolutePath}"
+                )
+            )
+        }
+        cmd.addAll(
+            listOf(
+                "-S", "$bindHost:$chosenPort",
+                "-t", docRoot.absolutePath
+            )
         )
         if (config.dir == "." || config.dir == "./") {
             cmd.add(routerFile.absolutePath)
@@ -508,6 +521,21 @@ class ShellService : Service() {
         }
         runCatching { out.writeText(content) }
         return out
+    }
+
+    private fun ensureCaBundle(tmpDir: File): File? {
+        val out = File(tmpDir, "cert.pem")
+        if (out.isFile && out.length() > 0L) {
+            return out
+        }
+        return runCatching {
+            assets.open("cert.pem").use { input ->
+                out.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            if (out.isFile && out.length() > 0L) out else null
+        }.getOrNull()
     }
 
     private fun writeIpInfo(rootDir: File, localUrl: String, lanEnabled: Boolean, lanUrl: String?) {
