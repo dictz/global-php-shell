@@ -64,8 +64,9 @@ jobs:
             echo "RANLIB=${TOOLCHAIN}/bin/llvm-ranlib"
             echo "STRIP=${TOOLCHAIN}/bin/llvm-strip"
             echo "READELF=${TOOLCHAIN}/bin/llvm-readelf"
-            echo "CFLAGS=-O2 -fPIC -D__ANDROID_API__=${API_LEVEL} -I${PREFIX}/include"
-            echo "CXXFLAGS=-O2 -fPIC -D__ANDROID_API__=${API_LEVEL} -I${PREFIX}/include"
+            echo "CPPFLAGS=-I${PREFIX}/include"
+            echo "CFLAGS=-O2 -fPIC -I${PREFIX}/include"
+            echo "CXXFLAGS=-O2 -fPIC -I${PREFIX}/include"
             echo "LDFLAGS=-L${PREFIX}/lib -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
             echo "PKG_CONFIG_LIBDIR=${PREFIX}/lib/pkgconfig"
           } >> "$GITHUB_ENV"
@@ -75,7 +76,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: sysroot
-          key: android-arm64-php-full-deps-v1-${{ env.OPENSSL_VER }}-${{ env.SQLITE_VER }}-${{ env.XML2_VER }}-${{ env.CURL_VER }}
+          key: android-arm64-php-full-deps-v2-${{ env.OPENSSL_VER }}-${{ env.SQLITE_VER }}-${{ env.XML2_VER }}-${{ env.CURL_VER }}
 
       - name: Build static C dependencies
         if: steps.cache-deps.outputs.cache-hit != 'true'
@@ -106,7 +107,7 @@ jobs:
             ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared && \
             make -j$(nproc) && make install)
 
-          # 5. SQLite3 (with FTS5, RTree, and column metadata enabled)
+          # 5. SQLIte3 (with FTS5, RTree, and column metadata enabled)
           curl -fSL "https://www.sqlite.org/2024/sqlite-autoconf-${SQLITE_VER}.tar.gz" | tar -xz
           (cd "sqlite-autoconf-${SQLITE_VER}" && \
             CFLAGS="${CFLAGS} -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_COLUMN_METADATA" \
@@ -116,7 +117,8 @@ jobs:
           # 6. libpng (for GD)
           curl -fSL "https://downloads.sourceforge.net/project/libpng/libpng16/${PNG_VER}/libpng-${PNG_VER}.tar.xz" | tar -xJ
           (cd "libpng-${PNG_VER}" && \
-            ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared --with-zlib-prefix="${PREFIX}" && \
+            CPPFLAGS="-I${PREFIX}/include" \
+            ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared && \
             make -j$(nproc) && make install)
 
           # 7. libjpeg-turbo (for GD)
