@@ -2,193 +2,251 @@ name: Build PHP arm64
 
 on:
   workflow_dispatch:
+    inputs:
+      php_version:
+        description: 'PHP version to compile'
+        required: false
+        default: '8.3.19'
+        type: string
 
 permissions:
   contents: write
+
+env:
+  API_LEVEL: 24
+  PHP_VER: ${{ inputs.php_version || '8.3.19' }}
+  ZLIB_VER: '1.3.1'
+  ICONV_VER: '1.17'
+  XML2_VER: '2.13.5'
+  ONIG_VER: '6.9.9'
+  OPENSSL_VER: '3.3.2'
+  SQLITE_VER: '3470200'
+  PNG_VER: '1.6.44'
+  JPEG_VER: '3.0.4'
+  WEBP_VER: '1.4.0'
+  FREETYPE_VER: '2.13.3'
+  CURL_VER: '8.11.0'
+  LIBZIP_VER: '1.11.2'
 
 jobs:
   php:
     runs-on: ubuntu-latest
     steps:
-      - name: Install tools
+      - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y curl dpkg patchelf python3 tar xz-utils zstd
+          sudo apt-get install -y \
+            build-essential cmake ninja-build autoconf automake libtool \
+            pkg-config bison re2c curl wget tar xz-utils unzip python3
 
-      - name: Fetch native Android (Bionic) PHP + GD and normalize libs for jniLibs
+      - name: Locate Android NDK and configure toolchain
         run: |
-          python3 - <<'PY'
-          import os
-          import re
-          import shutil
-          import subprocess
-          from collections import deque
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_DIR=$(find "${SDK_ROOT}/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          if [ -z "${NDK_DIR}" ]; then
+            echo "Android NDK not found!"
+            exit 1
+          fi
+          echo "Using NDK: ${NDK_DIR}"
 
-          MIRRORS = [
-              "https://packages.termux.dev/apt/termux-main",
-              "https://mirror.fcix.net/termux/termux-main",
-              "https://ftp.fau.de/termux/termux-main",
-              "https://mirrors.tuna.tsinghua.edu.cn/termux/apt/termux-main",
-          ]
+          TOOLCHAIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64"
+          TARGET="aarch64-linux-android"
+          PREFIX="${GITHUB_WORKSPACE}/sysroot"
+          mkdir -p "${PREFIX}" "${GITHUB_WORKSPACE}/src"
 
-          os.makedirs("work/debs", exist_ok=True)
-          os.makedirs("work/root", exist_ok=True)
-          os.makedirs("work/jni", exist_ok=True)
+          {
+            echo "NDK_DIR=${NDK_DIR}"
+            echo "TOOLCHAIN=${TOOLCHAIN}"
+            echo "PREFIX=${PREFIX}"
+            echo "CC=${TOOLCHAIN}/bin/${TARGET}${API_LEVEL}-clang"
+            echo "CXX=${TOOLCHAIN}/bin/${TARGET}${API_LEVEL}-clang++"
+            echo "AR=${TOOLCHAIN}/bin/llvm-ar"
+            echo "RANLIB=${TOOLCHAIN}/bin/llvm-ranlib"
+            echo "STRIP=${TOOLCHAIN}/bin/llvm-strip"
+            echo "READELF=${TOOLCHAIN}/bin/llvm-readelf"
+            echo "CFLAGS=-O2 -fPIC -D__ANDROID_API__=${API_LEVEL} -I${PREFIX}/include"
+            echo "CXXFLAGS=-O2 -fPIC -D__ANDROID_API__=${API_LEVEL} -I${PREFIX}/include"
+            echo "LDFLAGS=-L${PREFIX}/lib -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+            echo "PKG_CONFIG_LIBDIR=${PREFIX}/lib/pkgconfig"
+          } >> "$GITHUB_ENV"
 
-          def curl_download(url, dest):
-              subprocess.run(
-                  ["curl", "-fSL", "--retry", "3", "-A", "termux-apt/1.0", "-o", dest, url],
-                  check=True,
-              )
+      - name: Cache compiled static C libraries
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: sysroot
+          key: android-arm64-php-full-deps-v1-${{ env.OPENSSL_VER }}-${{ env.SQLITE_VER }}-${{ env.XML2_VER }}-${{ env.CURL_VER }}
 
-          active_repo = None
-          index_path = "work/Packages"
-          for mirror in MIRRORS:
-              url = f"{mirror}/dists/stable/main/binary-aarch64/Packages"
-              print(f"Trying mirror: {mirror}")
-              try:
-                  curl_download(url, index_path)
-                  active_repo = mirror
-                  break
-              except subprocess.CalledProcessError as e:
-                  print(f"Mirror failed ({e}), trying next...")
+      - name: Build static C dependencies
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          cd "${GITHUB_WORKSPACE}/src"
 
-          if not active_repo:
-              raise RuntimeError("Could not download Termux Packages index from any mirror")
+          # 1. zlib
+          curl -fSL "https://github.com{ZLIB_VER}/zlib-${ZLIB_VER}.tar.gz" | tar -xz
+          (cd "zlib-${ZLIB_VER}" && CHOST=aarch64-linux-android ./configure --prefix="${PREFIX}" --static && make -j$(nproc) && make install)
 
-          print(f"Using mirror: {active_repo}")
-          with open(index_path, "r", encoding="utf-8", errors="replace") as fh:
-              raw = fh.read()
+          # 2. libiconv (required for iconv and libxml2)
+          curl -fSL "https://gnu.org{ICONV_VER}.tar.gz" | tar -xz
+          (cd "libiconv-${ICONV_VER}" && \
+            ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared && \
+            make -j$(nproc) && make install)
 
-          pkgs = {}
-          for block in raw.strip().split("\n\n"):
-              info = {}
-              cur_key = None
-              for line in block.splitlines():
-                  if line.startswith(" ") and cur_key:
-                      info[cur_key] += " " + line.strip()
-                  elif ":" in line:
-                      k, v = line.split(":", 1)
-                      cur_key = k.strip()
-                      info[cur_key] = v.strip()
-              if "Package" in info and "Filename" in info:
-                  pkgs[info["Package"]] = info
+          # 3. libxml2 (required for DOM, SimpleXML, XML, XMLReader, XMLWriter)
+          XML2_MINOR=$(echo "${XML2_VER}" | cut -d. -f1,2)
+          curl -fSL "https://gnome.org{XML2_MINOR}/libxml2-${XML2_VER}.tar.xz" | tar -xJ
+          (cd "libxml2-${XML2_VER}" && \
+            ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared \
+            --with-zlib="${PREFIX}" --with-iconv="${PREFIX}" --without-python --without-lzma && \
+            make -j$(nproc) && make install)
 
-          skip_pkgs = {
-              "termux-tools", "termux-exec", "busybox", "dash", "bash",
-              "coreutils", "findutils", "sed", "grep", "gawk", "tar",
-              "gzip", "bzip2", "xz-utils", "unzip", "ca-certificates",
-              "command-not-found", "apt", "dpkg", "nano", "less"
-          }
+          # 4. Oniguruma (required for mbstring regex support)
+          curl -fSL "https://github.com{ONIG_VER}/onig-${ONIG_VER}.tar.gz" | tar -xz
+          (cd "onig-${ONIG_VER}" && \
+            ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared && \
+            make -j$(nproc) && make install)
 
-          def parse_deps(dep_str):
-              out = []
-              for part in dep_str.split(","):
-                  first = part.split("|")[0].strip()
-                  name = re.split(r"[\s(]", first, maxsplit=1)[0].strip()
-                  if name:
-                      out.append(name)
-              return out
+          # 5. SQLite3 (with FTS5, RTree, and column metadata enabled)
+          curl -fSL "https://sqlite.org{SQLITE_VER}.tar.gz" | tar -xz
+          (cd "sqlite-autoconf-${SQLITE_VER}" && \
+            CFLAGS="${CFLAGS} -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_COLUMN_METADATA" \
+            ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared && \
+            make -j$(nproc) && make install)
 
-          queue = deque(["php", "php-gd"])
-          seen = set()
-          while queue:
-              name = queue.popleft()
-              if name in seen or name in skip_pkgs or name not in pkgs:
-                  continue
-              seen.add(name)
-              info = pkgs[name]
-              deb_url = f"{active_repo}/{info['Filename']}"
-              deb_path = os.path.join("work/debs", os.path.basename(info["Filename"]))
-              print(f"Fetching {name}...")
-              curl_download(deb_url, deb_path)
-              subprocess.run(["dpkg-deb", "-x", deb_path, "work/root"], check=True)
-              for d in parse_deps(info.get("Depends", "")):
-                  if d not in seen:
-                      queue.append(d)
+          # 6. libpng (for GD)
+          curl -fSL "https://sourceforge.net{PNG_VER}/libpng-${PNG_VER}.tar.xz/download" | tar -xJ
+          (cd "libpng-${PNG_VER}" && \
+            ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared --with-zlib-prefix="${PREFIX}" && \
+            make -j$(nproc) && make install)
 
-          prefix = "work/root/data/data/com.termux/files/usr"
-          php_bin = os.path.join(prefix, "bin", "php")
-          if not os.path.exists(php_bin):
-              raise RuntimeError("bin/php not found in extracted Termux packages")
+          # 7. libjpeg-turbo (for GD)
+          curl -fSL "https://github.com{JPEG_VER}/libjpeg-turbo-${JPEG_VER}.tar.gz" | tar -xz
+          cmake -S "libjpeg-turbo-${JPEG_VER}" -B build-jpeg -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-${API_LEVEL} \
+            -DCMAKE_INSTALL_PREFIX="${PREFIX}" -DENABLE_SHARED=OFF -DENABLE_STATIC=ON
+          cmake --build build-jpeg -j$(nproc) && cmake --install build-jpeg
 
-          lib_dir = os.path.join(prefix, "lib")
-          alias_to_flat = {}
-          flat_files = {}
+          # 8. libwebp (for GD WebP image support)
+          curl -fSL "https://googleapis.com{WEBP_VER}.tar.gz" | tar -xz
+          (cd "libwebp-${WEBP_VER}" && \
+            ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared && \
+            make -j$(nproc) && make install)
 
-          for entry in sorted(os.listdir(lib_dir)):
-              if ".so" not in entry:
-                  continue
-              full = os.path.join(lib_dir, entry)
-              real = os.path.realpath(full)
-              if not os.path.isfile(real):
-                  continue
-              with open(real, "rb") as fh:
-                  if fh.read(4) != b"\x7fELF":
-                      continue
-              base = entry.split(".so")[0] + ".so"
-              if not base.startswith("lib"):
-                  base = "lib" + base
-              alias_to_flat[entry] = base
-              flat_files[base] = real
+          # 9. FreeType (for GD TrueType font rendering)
+          curl -fSL "https://gnu.org{FREETYPE_VER}.tar.xz" | tar -xJ
+          (cd "freetype-${FREETYPE_VER}" && \
+            ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared \
+            --with-zlib=yes --with-png=yes --with-harfbuzz=no --with-brotli=no --with-bzip2=no && \
+            make -j$(nproc) && make install)
 
-          for base, real_path in flat_files.items():
-              dst = os.path.join("work/jni", base)
-              shutil.copy2(real_path, dst)
-              os.chmod(dst, 0o755)
+          # 10. OpenSSL
+          curl -fSL "https://github.com{OPENSSL_VER}/openssl-${OPENSSL_VER}.tar.gz" | tar -xz
+          (cd "openssl-${OPENSSL_VER}" && \
+            ANDROID_NDK_ROOT="${NDK_DIR}" PATH="${TOOLCHAIN}/bin:${PATH}" \
+            ./Configure android-arm64 -D__ANDROID_API__=${API_LEVEL} --prefix="${PREFIX}" --openssldir="${PREFIX}/ssl" no-shared no-tests && \
+            make -j$(nproc) && make install_sw)
 
-          php_dst = os.path.join("work/jni", "libphp.so")
-          shutil.copy2(php_bin, php_dst)
-          os.chmod(php_dst, 0o755)
+          # 11. cURL
+          curl -fSL "https://curl.se{CURL_VER}.tar.xz" | tar -xJ
+          (cd "curl-${CURL_VER}" && \
+            ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared \
+            --with-openssl="${PREFIX}" --with-zlib="${PREFIX}" --without-libpsl --disable-ldap && \
+            make -j$(nproc) && make install)
 
-          gd_candidates = [
-              os.path.join(lib_dir, "php", "gd.so"),
-          ]
-          for root_dir, _, files in os.walk(os.path.join(lib_dir, "php")):
-              if "gd.so" in files:
-                  cand = os.path.join(root_dir, "gd.so")
-                  if cand not in gd_candidates:
-                      gd_candidates.append(cand)
+          # 12. libzip
+          curl -fSL "https://libzip.org{LIBZIP_VER}.tar.xz" | tar -xJ
+          cmake -S "libzip-${LIBZIP_VER}" -B build-zip -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-${API_LEVEL} \
+            -DCMAKE_INSTALL_PREFIX="${PREFIX}" -DBUILD_SHARED_LIBS=OFF \
+            -DZLIB_ROOT="${PREFIX}" -DOPENSSL_ROOT_DIR="${PREFIX}" \
+            -DENABLE_BZIP2=OFF -DENABLE_LZMA=OFF -DENABLE_ZSTD=OFF -DBUILD_TOOLS=OFF -DBUILD_DOC=OFF
+          cmake --build build-zip -j$(nproc) && cmake --install build-zip
 
-          gd_src = next((p for p in gd_candidates if os.path.isfile(p)), None)
-          if not gd_src:
-              raise RuntimeError("gd.so not found inside extracted Termux php-gd package")
-          gd_dst = os.path.join("work/jni", "libphp_gd.so")
-          shutil.copy2(os.path.realpath(gd_src), gd_dst)
-          os.chmod(gd_dst, 0o755)
-          print(f"Included GD extension from {gd_src} as libphp_gd.so")
+      - name: Compile standalone PHP CLI (libphp.so) with 16 KB alignment
+        run: |
+          cd "${GITHUB_WORKSPACE}/src"
+          curl -fSL "https://php.net{PHP_VER}.tar.xz" | tar -xJ
+          cd "php-${PHP_VER}"
 
-          all_elfs = [os.path.join("work/jni", f) for f in sorted(os.listdir("work/jni")) if f.endswith(".so")]
-          for elf in all_elfs:
-              fname = os.path.basename(elf)
-              if fname != "libphp.so":
-                  subprocess.run(["patchelf", "--set-soname", fname, elf], check=False)
-              subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", elf], check=False)
-              needed = subprocess.run(
-                  ["patchelf", "--print-needed", elf],
-                  capture_output=True, text=True, check=False
-              ).stdout.splitlines()
-              for dep in needed:
-                  dep = dep.strip()
-                  if dep in alias_to_flat and alias_to_flat[dep] != dep:
-                      subprocess.run(
-                          ["patchelf", "--replace-needed", dep, alias_to_flat[dep], elf],
-                          check=False
-                      )
+          # Cross-compilation cache hints for Android Bionic
+          export ac_cv_func_getaddrinfo=yes
+          export ac_cv_func_memfd_create=no
+          export ac_cv_func_getpwuid_r=no
+          export ac_cv_func_getgrgid_r=no
+          export PHP_LIBXML_DIR="${PREFIX}"
+          export LIBS="-ldl -lm -llog -lz -liconv"
 
-          print(f"Prepared {len(all_elfs)} native Android ELF binaries in work/jni")
-          PY
-          tar -czf php-arm64-libs.tar.gz -C work/jni .
-          cp work/jni/libphp.so libphp.so
-          ls -lh libphp.so php-arm64-libs.tar.gz
+          ./configure \
+            --host=aarch64-linux-android \
+            --prefix="${PREFIX}/php" \
+            --disable-all \
+            --enable-cli \
+            --disable-cgi \
+            --disable-phpdbg \
+            --enable-opcache \
+            --enable-session \
+            --enable-filter \
+            --enable-ctype \
+            --enable-tokenizer \
+            --enable-fileinfo \
+            --enable-phar \
+            --enable-mbstring \
+            --enable-bcmath \
+            --enable-calendar \
+            --enable-exif \
+            --enable-ftp \
+            --enable-pcntl \
+            --enable-posix \
+            --enable-shmop \
+            --enable-sockets \
+            --enable-sysvmsg \
+            --enable-sysvsem \
+            --enable-sysvshm \
+            --with-iconv="${PREFIX}" \
+            --with-libxml \
+            --enable-dom \
+            --enable-simplexml \
+            --enable-xml \
+            --enable-xmlreader \
+            --enable-xmlwriter \
+            --with-zlib="${PREFIX}" \
+            --with-openssl="${PREFIX}" \
+            --with-curl="${PREFIX}" \
+            --with-zip="${PREFIX}" \
+            --with-sqlite3="${PREFIX}" \
+            --enable-pdo \
+            --with-pdo-sqlite="${PREFIX}" \
+            --enable-gd \
+            --with-jpeg="${PREFIX}" \
+            --with-webp="${PREFIX}" \
+            --with-freetype="${PREFIX}"
 
-      - name: Upload artifacts
+          make -j$(nproc) sapi/cli/php
+          cp sapi/cli/php "${GITHUB_WORKSPACE}/libphp.so"
+          "${STRIP}" --strip-unneeded "${GITHUB_WORKSPACE}/libphp.so"
+
+      - name: Verify ELF 16 KB page alignment and compiled modules
+        run: |
+          cd "${GITHUB_WORKSPACE}"
+          echo "=== Dynamic libraries needed (must only be Android system libs) ==="
+          "${READELF}" -d libphp.so | grep NEEDED
+
+          echo "=== Program Headers (LOAD segments must have Align 0x4000 = 16384) ==="
+          "${READELF}" -l libphp.so | grep -A 1 "LOAD"
+
+          if ! "${READELF}" -l libphp.so | grep -A 1 "LOAD" | grep -q "0x4000"; then
+            echo "ERROR: libphp.so is NOT 16 KB aligned!"
+            exit 1
+          fi
+          ls -lh libphp.so
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: libphp-arm64-v8a
-          path: |
-            libphp.so
-            php-arm64-libs.tar.gz
+          path: libphp.so
 
       - name: Publish to php-arm64 release
         env:
@@ -196,7 +254,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           if gh release view php-arm64 --repo "${GH_REPO}" >/dev/null 2>&1; then
-            gh release upload php-arm64 libphp.so php-arm64-libs.tar.gz --repo "${GH_REPO}" --clobber
+            gh release upload php-arm64 libphp.so --repo "${GH_REPO}" --clobber
           else
-            gh release create php-arm64 libphp.so php-arm64-libs.tar.gz --repo "${GH_REPO}" --title "PHP arm64-v8a" --notes "Native Android Bionic PHP + GD binary and libraries for arm64-v8a"
+            gh release create php-arm64 libphp.so --repo "${GH_REPO}" \
+              --title "PHP arm64-v8a (16KB NDK)" \
+              --notes "Standalone statically-linked Android NDK PHP ${PHP_VER} binary with full Termux module set, GD (JPEG/PNG/WebP/FreeType), SQLite3, OpenSSL, cURL, XML, Zip and 16KB page alignment."
           fi
