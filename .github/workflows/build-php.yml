@@ -145,11 +145,11 @@ jobs:
           # 10. OpenSSL
           curl -fSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VER}/openssl-${OPENSSL_VER}.tar.gz" | tar -xz
           (cd "openssl-${OPENSSL_VER}" && \
-            ANDROID_NDK_ROOT="${NDK_DIR}" PATH="${TOOLCHAIN}/bin:${PATH}" \
+            export ANDROID_NDK_ROOT="${NDK_DIR}" PATH="${TOOLCHAIN}/bin:${PATH}" && \
             ./Configure android-arm64 -D__ANDROID_API__=${API_LEVEL} --prefix="${PREFIX}" --openssldir="${PREFIX}/ssl" no-shared no-tests && \
             make -j$(nproc) && make install_sw)
 
-          # 11. cURL
+          # 11. cRL
           curl -fSL "https://curl.se/download/curl-${CURL_VER}.tar.xz" | tar -xJ
           (cd "curl-${CURL_VER}" && \
             ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared \
@@ -260,5 +260,5 @@ jobs:
           else
             gh release create php-arm64 libphp.so --repo "${GH_REPO}" \
               --title "PHP arm64-v8a (16KB NDK)" \
-              --notes "Standalone statically-linked Android NDK PHP ${PHP_VER} binary with full Termux module set, GD (JPEG/PNG/WebP/FreeType), SQLite3, OpenSSL, cURL, XML, Zip and 16KB page alignment."
+              --notes "Standalone statically-linked Android NDK PHP ${PHP_VER} binary with full Termux module set, GD (JPEG/PNG/WebP/FreeType), SQLIte3, OpenSSL, cURL, XML, Zip and 16KB page alignment."
           fi
