@@ -1,725 +1,909 @@
 package dev.globalphpshell
 
-import android.Manifest
-import android.app.ActivityManager
-import android.content.ActivityNotFoundException
-import android.content.BroadcastReceiver
-import android.content.ComponentName
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
-import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
-import android.os.Bundle
-import android.provider.OpenableColumns
-import android.webkit.RenderProcessGoneDetail
-import android.webkit.WebResourceRequest
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import android.widget.Toast
-import androidx.activity.OnBackPressedCallback
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
-import androidx.core.content.ContextCompat
-import org.json.JSONObject
-import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
+import android.os.IBinder
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.core.app.NotificationCompat
+import java.io.BufferedReader
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.io.InputStreamReader
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.ArrayDeque
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
-class MainActivity : BaseWebViewActivity() {
+class ShellService : Service() {
 
-    private var currentPort: Int = 0
-    private var currentUrl: String? = null
-    private var allowExternalLinks: Boolean = true
-    private var clearHistoryOnNextFinish: Boolean = false
+    private val worker = Executors.newSingleThreadExecutor()
+    private val isStopping = AtomicBoolean(false)
+    private val consecutiveRestarts = AtomicInteger(0)
 
-    private val pendingProcessTexts = mutableListOf<String>()
-    private val pendingOpenGpsFiles = mutableListOf<GpsFilePayload>()
-    private var isLocalPageLoaded: Boolean = false
+    @Volatile
+    private var phpProcess: Process? = null
+    @Volatile
+    private var activeRootPath: String? = null
+    @Volatile
+    private var activePort: Int = 0
+    @Volatile
+    private var activeConfig: AppConfig? = null
+    @Volatile
+    private var currentLanEnabled: Boolean = false
+    @Volatile
+    private var wakeLockHeld: Boolean = false
+    @Volatile
+    private var lastLanUrl: String? = null
+    @Volatile
+    private var lastStderrTail: List<String> = emptyList()
 
-    private data class GpsFilePayload(
-        val path: String,
-        val name: String,
-        val size: Long
-    )
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
-    private val importZipLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { zipUri ->
-        if (zipUri != null) {
-            performZipImport(zipUri)
-        } else if (!ShellService.isWorkspaceInitialized(this)) {
-            showFirstRunSetupDialog()
-        }
-    }
-
-    private val exportZipLauncher = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("application/zip")
-    ) { targetUri ->
-        if (targetUri != null) {
-            performZipExport(targetUri)
-        }
-    }
-
-    private val notificationPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
+    data class AppConfig(
+        val dir: String = "myapp",
+        val entry: String = "app.php",
+        val lan: Boolean = false,
+        val port: Int = 8080,
+        val workers: Int = 4,
+        val title: String = "MyApp",
+        val allowExternalLinks: Boolean = true,
+        val log: Boolean = false,
+        val gpsMenu: Boolean = false
     ) {
-        handleStartupFlow(intent)
+        val entryFilePath: String
+            get() = entry.substringBefore('?').substringBefore('#')
+                .trimStart('/').ifEmpty { "app.php" }
     }
 
-    private val shellReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            when (intent?.action) {
-                ShellService.ACTION_SERVER_READY -> {
-                    val port = intent.getIntExtra(ShellService.EXTRA_PORT, 0)
-                    val entry = intent.getStringExtra("entry")?.takeIf { it.isNotBlank() } ?: "app.php"
-                    val title = intent.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: "MyApp"
-                    allowExternalLinks = intent.getBooleanExtra(
-                        ShellService.EXTRA_ALLOW_EXTERNAL_LINKS,
-                        true
-                    )
-                    val gpsMenu = intent.getBooleanExtra(ShellService.EXTRA_GPS_MENU, false)
-                    updateExternalEntryPoints(hasRoot = true, gpsMenu = gpsMenu)
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+    }
 
-                    if (port > 0) {
-                        val url = "http://127.0.0.1:$port/$entry"
-                        val alreadyLoadedSameUrl = isLocalPageLoaded &&
-                            currentPort == port &&
-                            currentEntry == entry &&
-                            webView?.url?.startsWith(url) == true
+    override fun onBind(intent: Intent?): IBinder? = null
 
-                        currentPort = port
-                        currentEntry = entry
-                        currentTitle = title
-                        setTaskDescription(ActivityManager.TaskDescription(title))
-
-                        if (!alreadyLoadedSameUrl) {
-                            currentUrl = url
-                            clearHistoryOnNextFinish = true
-                            isLocalPageLoaded = false
-                            ensureBaseWebView().loadUrl(url)
-                        } else {
-                            flushPendingEventsToWebView(ensureBaseWebView())
-                        }
-                    }
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_EXIT -> {
+                shutdownAndExit()
+                return START_NOT_STICKY
+            }
+            ACTION_STOP -> {
+                isStopping.set(true)
+                stopPhpProcess()
+                activePort = 0
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_WAKELOCK -> {
+                toggleWakeLock()
+                updateNotification()
+                return START_STICKY
+            }
+            ACTION_RESTORE_NOTIFICATION -> {
+                if (!isStopping.get()) {
+                    updateNotification()
                 }
-                ShellService.ACTION_SERVER_ERROR -> {
-                    val err = intent.getStringExtra(ShellService.EXTRA_ERROR) ?: "Unknown PHP server error"
-                    showInlineError(err)
-                }
-                ShellService.ACTION_CLOSE_APP -> {
-                    finishAndRemoveTask()
-                }
+                return START_STICKY
+            }
+            ACTION_RESTART -> {
+                val root = getWorkspaceDir(this).absolutePath
+                isStopping.set(false)
+                consecutiveRestarts.set(0)
+                startForeground(NOTIFICATION_ID, buildNotification(activeConfig?.title ?: "MyApp"))
+                worker.execute { launchServer(root, forceRestart = true) }
+                return START_STICKY
+            }
+            ACTION_START -> {
+                val root = getWorkspaceDir(this).absolutePath
+                isStopping.set(false)
+                startForeground(NOTIFICATION_ID, buildNotification(activeConfig?.title ?: "MyApp"))
+                worker.execute { launchServer(root, forceRestart = false) }
+                return START_STICKY
             }
         }
-    }
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-
-        setupRootContainer()
-        cleanupStaleCacheFilesAsync()
-        ensureBaseWebView()
-        initTts()
-        registerShellReceiver()
-
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                val wv = webView
-                if (wv != null && wv.canGoBack()) {
-                    wv.goBack()
-                } else {
-                    moveTaskToBack(true)
-                }
-            }
-        })
-
-        handleIncomingProcessText(intent)
-        handleIncomingViewIntent(intent)
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            handleStartupFlow(intent)
-        }
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleIncomingProcessText(intent)
-        handleIncomingViewIntent(intent)
-
-        val shortcutAction = intent.getStringExtra(ShellService.EXTRA_SHORTCUT_ACTION)
-        if (!shortcutAction.isNullOrEmpty() || !ShellService.isWorkspaceInitialized(this)) {
-            handleStartupFlow(intent)
-        } else if (currentPort == 0) {
-            startShellService(restart = false)
-        }
+        return START_STICKY
     }
 
     override fun onDestroy() {
-        runCatching { unregisterReceiver(shellReceiver) }
-        isLocalPageLoaded = false
+        isStopping.set(true)
+        stopPhpProcess()
+        releaseWakeLock()
+        worker.shutdownNow()
         super.onDestroy()
     }
 
-    override fun destroyBaseWebView() {
-        isLocalPageLoaded = false
-        super.destroyBaseWebView()
-    }
-
-    override fun createClientForWebView(): WebViewClient {
-        return object : WebViewClient() {
-            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                super.onPageStarted(view, url, favicon)
-                isLocalPageLoaded = false
-                activeDownloadBatches.clear()
-                abortAllChunkedTransfers()
-            }
-
-            override fun shouldOverrideUrlLoading(
-                view: WebView?,
-                request: WebResourceRequest?
-            ): Boolean {
-                val uri = request?.url ?: return false
-                val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
-                if (scheme == "blob" || scheme == "data" || scheme == "about") {
-                    return false
-                }
-                if (scheme == "http" || scheme == "https") {
-                    val host = uri.host?.lowercase(Locale.ROOT) ?: ""
-                    if (host == "127.0.0.1" || host == "localhost") {
-                        return false
-                    }
-                    if (!allowExternalLinks) {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "External links are disabled in app.ini",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                        return true
-                    }
-                    showExternalLinkConfirmDialog(uri)
-                    return true
-                }
-
-                if (!allowExternalLinks) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "External links are disabled in app.ini",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    return true
-                }
-
-                if (scheme == "intent") {
-                    runCatching {
-                        val parsed = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME).apply {
-                            addCategory(Intent.CATEGORY_BROWSABLE)
-                            component = null
-                            selector = null
-                        }
-                        try {
-                            startActivity(parsed)
-                        } catch (_: ActivityNotFoundException) {
-                            val fallback = parsed.getStringExtra("browser_fallback_url")
-                            if (!fallback.isNullOrBlank()) {
-                                val fbUri = Uri.parse(fallback)
-                                if (fbUri.scheme == "http" || fbUri.scheme == "https") {
-                                    showExternalLinkConfirmDialog(fbUri)
-                                }
-                            } else {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "No app found to handle intent",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        }
-                    }.onFailure {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "Invalid intent URI",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                    return true
-                }
-
-                runCatching {
-                    startActivity(Intent(Intent.ACTION_VIEW, uri))
-                }.onFailure {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "No app found to handle $scheme:",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-                return true
-            }
-
-            override fun onPageFinished(view: WebView?, url: String?) {
-                super.onPageFinished(view, url)
-                if (polyfillJs.isNotEmpty()) {
-                    view?.evaluateJavascript(polyfillJs, null)
-                }
-                if (url != null && url.startsWith("http://127.0.0.1:")) {
-                    isLocalPageLoaded = true
-                    if (clearHistoryOnNextFinish) {
-                        clearHistoryOnNextFinish = false
-                        view?.clearHistory()
-                    }
-                    if (view != null) {
-                        flushPendingEventsToWebView(view)
-                    }
-                }
-            }
-
-            override fun onRenderProcessGone(
-                view: WebView?,
-                detail: RenderProcessGoneDetail?
-            ): Boolean {
-                mainHandler.post {
-                    isLocalPageLoaded = false
-                    activeDownloadBatches.clear()
-                    abortAllChunkedTransfers()
-                    val reloadUrl = currentUrl ?: if (currentPort > 0) {
-                        "http://127.0.0.1:$currentPort/$currentEntry"
-                    } else {
-                        null
-                    }
-                    destroyBaseWebView()
-                    val recreated = ensureBaseWebView()
-                    if (!reloadUrl.isNullOrBlank()) {
-                        clearHistoryOnNextFinish = true
-                        recreated.loadUrl(reloadUrl)
-                    } else if (ShellService.isWorkspaceInitialized(this@MainActivity)) {
-                        startShellService(restart = false)
-                    }
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Web view recovered after renderer restart",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-                return true
-            }
-        }
-    }
-
-    private fun handleStartupFlow(incoming: Intent?) {
-        val shortcutAction = incoming?.getStringExtra(ShellService.EXTRA_SHORTCUT_ACTION)
-        incoming?.removeExtra(ShellService.EXTRA_SHORTCUT_ACTION)
-
-        when (shortcutAction) {
-            "import_zip" -> {
-                launchImportZipPicker()
-                return
-            }
-            "export_zip" -> {
-                if (!ShellService.isWorkspaceInitialized(this)) {
-                    ensureDefaultProjectScaffold()
-                    ShellService.setWorkspaceInitialized(this, true)
-                }
-                startShellService(restart = false)
-                launchExportZipPicker()
-                return
-            }
-        }
-
-        if (!ShellService.isWorkspaceInitialized(this)) {
-            updateExternalEntryPoints(hasRoot = false, gpsMenu = false)
-            showFirstRunSetupDialog()
-        } else {
-            setComponentEnabled("dev.globalphpshell.HtmlViewerActivity", true)
-            setComponentEnabled("dev.globalphpshell.OpenGpsAlias", true)
-            startShellService(restart = false)
-        }
-    }
-
-    private fun showFirstRunSetupDialog() {
-        if (isFinishing || isDestroyed) return
-        AlertDialog.Builder(this)
-            .setTitle("Global PHP Shell")
-            .setMessage("Select a ZIP archive to extract into the internal workspace, or start with a default project.")
-            .setCancelable(false)
-            .setPositiveButton("Import from ZIP") { _, _ ->
-                launchImportZipPicker()
-            }
-            .setNegativeButton("Default project") { _, _ ->
-                if (ensureDefaultProjectScaffold()) {
-                    ShellService.setWorkspaceInitialized(this, true)
-                    setComponentEnabled("dev.globalphpshell.HtmlViewerActivity", true)
-                    setComponentEnabled("dev.globalphpshell.OpenGpsAlias", true)
-                    startShellService(restart = true)
-                } else {
-                    showInlineError("Could not initialize default project in internal workspace.")
-                }
-            }
-            .show()
-    }
-
-    private fun launchImportZipPicker() {
-        importZipLauncher.launch(
-            arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")
-        )
-    }
-
-    private fun launchExportZipPicker() {
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-        val safeTitle = currentTitle.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "workspace" }
-        exportZipLauncher.launch("${safeTitle}_$stamp.zip")
-    }
-
-    private fun performZipImport(zipUri: Uri) {
-        showToast("Importing ZIP archive...")
-        startService(Intent(this, ShellService::class.java).setAction(ShellService.ACTION_STOP))
-
-        ioExecutor.execute {
-            val workspace = ShellService.getWorkspaceDir(this)
-            val result = WorkspaceZipManager.importZipToWorkspace(this, zipUri, workspace)
-            mainHandler.post {
-                result.onSuccess {
-                    ShellService.setWorkspaceInitialized(this, true)
-                    setComponentEnabled("dev.globalphpshell.HtmlViewerActivity", true)
-                    setComponentEnabled("dev.globalphpshell.OpenGpsAlias", true)
-                    showToast("ZIP imported successfully")
-                    startShellService(restart = true)
-                }.onFailure { err ->
-                    val msg = err.message ?: "Failed to import ZIP archive"
-                    if (!ShellService.isWorkspaceInitialized(this)) {
-                        AlertDialog.Builder(this)
-                            .setTitle("Import Failed")
-                            .setMessage(msg)
-                            .setPositiveButton("Try again") { _, _ -> launchImportZipPicker() }
-                            .setNegativeButton("Default project") { _, _ ->
-                                ensureDefaultProjectScaffold()
-                                ShellService.setWorkspaceInitialized(this, true)
-                                startShellService(restart = true)
-                            }
-                            .show()
-                    } else {
-                        showToast("Import failed: $msg")
-                        startShellService(restart = true)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun performZipExport(targetUri: Uri) {
-        showToast("Exporting workspace to ZIP...")
-        ioExecutor.execute {
-            val workspace = ShellService.getWorkspaceDir(this)
-            val result = WorkspaceZipManager.exportWorkspaceToZip(this, workspace, targetUri)
-            mainHandler.post {
-                result.onSuccess {
-                    showToast("Exported to ZIP successfully")
-                }.onFailure { err ->
-                    showToast("Export failed: ${err.message ?: "Unknown error"}")
-                }
-            }
-        }
-    }
-
-    private fun flushPendingEventsToWebView(view: WebView) {
-        mainHandler.postDelayed({
-            if (!isLocalPageLoaded) return@postDelayed
-            val texts = synchronized(pendingProcessTexts) {
-                pendingProcessTexts.toList().also { pendingProcessTexts.clear() }
-            }
-            for (t in texts) {
-                dispatchProcessTextEvent(view, t)
-            }
-
-            val files = synchronized(pendingOpenGpsFiles) {
-                pendingOpenGpsFiles.toList().also { pendingOpenGpsFiles.clear() }
-            }
-            for (f in files) {
-                dispatchOpenGpsEvent(view, f)
-            }
-        }, 150L)
-    }
-
-    private fun handleIncomingProcessText(incoming: Intent?) {
-        val text = incoming?.getStringExtra(ProcessTextActivity.EXTRA_GPS_PROCESS_TEXT) ?: return
-        incoming.removeExtra(ProcessTextActivity.EXTRA_GPS_PROCESS_TEXT)
-        if (text.isEmpty()) return
-
-        if (!ShellService.isWorkspaceInitialized(this)) {
-            synchronized(pendingProcessTexts) { pendingProcessTexts.clear() }
+    private fun launchServer(rootPath: String, forceRestart: Boolean) {
+        val rootDir = File(rootPath).apply { mkdirs() }
+        if (!rootDir.isDirectory) {
+            sendError(rootDir, "Internal workspace directory could not be created: $rootPath")
             return
         }
 
-        val wv = webView
-        if (isLocalPageLoaded && wv != null && wv.url?.startsWith("http://127.0.0.1:") == true) {
-            dispatchProcessTextEvent(wv, text)
-        } else {
-            synchronized(pendingProcessTexts) { pendingProcessTexts.add(text) }
-        }
-    }
-
-    private fun handleIncomingViewIntent(incoming: Intent?) {
-        if (incoming?.action != Intent.ACTION_VIEW) return
-        val uri = incoming.data ?: return
-        incoming.data = null
-
-        if (!ShellService.isWorkspaceInitialized(this)) {
-            synchronized(pendingOpenGpsFiles) { pendingOpenGpsFiles.clear() }
+        val existing = phpProcess
+        val existingCfg = activeConfig
+        if (!forceRestart && existing != null && existing.isAlive &&
+            activeRootPath == rootPath && activePort > 0 && existingCfg != null
+        ) {
+            broadcastReady(activePort, existingCfg)
+            updateNotification()
             return
         }
 
-        val rawName = resolveUriDisplayName(uri).ifBlank { "shared_file" }
-        val safeName = sanitizeFileName(rawName)
+        stopPhpProcess()
+        if (isStopping.get()) return
 
-        val openedStream = runCatching {
-            if (uri.scheme.equals("file", ignoreCase = true)) {
-                uri.path?.let { FileInputStream(File(it)) }
+        val config = loadOrCreateAppConfig(rootDir)
+        activeConfig = config
+        activeRootPath = rootPath
+        currentLanEnabled = config.lan
+
+        if (wakeLockHeld) {
+            if (currentLanEnabled) {
+                acquireWifiLock()
             } else {
-                contentResolver.openInputStream(uri)
+                releaseWifiLock()
             }
-        }.getOrNull()
+        }
 
-        if (openedStream == null) {
-            showToast("Unable to open incoming file URI")
+        val docRoot = resolveDocRoot(rootDir, config.dir)
+        if (docRoot == null || !docRoot.isDirectory) {
+            sendError(rootDir, "Project directory '${config.dir}' not found inside workspace")
             return
         }
 
-        ioExecutor.execute {
-            val copiedFile = runCatching {
-                val workspace = ShellService.getWorkspaceDir(this)
-                val inboxDir = File(workspace, "inbox").apply { mkdirs() }
-                val targetFile = File(inboxDir, safeName)
-                if (targetFile.exists()) {
-                    targetFile.delete()
-                }
-                BufferedInputStream(openedStream).use { bis ->
-                    BufferedOutputStream(FileOutputStream(targetFile)).use { bos ->
-                        bis.copyTo(bos)
-                    }
-                }
-                targetFile
-            }.getOrNull()
+        val entryFile = File(docRoot, config.entryFilePath)
+        if (!entryFile.isFile) {
+            sendError(rootDir, "Entry file '${config.entryFilePath}' not found inside ${config.dir}")
+            return
+        }
 
-            if (copiedFile == null || !copiedFile.isFile) {
-                showToast("Unable to copy incoming file to workspace/inbox")
-                return@execute
-            }
+        val tmpDir = File(cacheDir, "php_tmp").apply { mkdirs() }
+        val userPhpIni = ensureUserPhpIni(rootDir, tmpDir)
+        val routerFile = ensureRouterScript(tmpDir)
+        val caBundle = ensureCaBundle(tmpDir)
 
-            val payload = GpsFilePayload(
-                path = copiedFile.absolutePath,
-                name = copiedFile.name,
-                size = copiedFile.length()
+        val bindHost = if (config.lan) "0.0.0.0" else "127.0.0.1"
+        val chosenPort = choosePort(config.port)
+        val phpBinary = File(applicationInfo.nativeLibraryDir, "libphp.so")
+        if (!phpBinary.exists()) {
+            sendError(rootDir, "PHP binary not found at ${phpBinary.absolutePath}")
+            return
+        }
+
+        val cmd = mutableListOf(
+            phpBinary.absolutePath,
+            "-n",
+            "-c", userPhpIni.absolutePath,
+            "-d", "sys_temp_dir=${tmpDir.absolutePath}",
+            "-d", "upload_tmp_dir=${tmpDir.absolutePath}",
+            "-d", "session.save_path=${tmpDir.absolutePath}",
+            "-d", "display_errors=Off",
+            "-d", "display_startup_errors=Off",
+            "-d", "log_errors=On",
+            "-d", "error_log=${File(tmpDir, "php_errors.log").absolutePath}",
+            "-d", "opcache.enable=0",
+            "-d", "opcache.enable_cli=0",
+            "-d", "opcache.lockfile_path=${tmpDir.absolutePath}",
+            "-d", "extension_dir=${applicationInfo.nativeLibraryDir}",
+            "-d", "extension=libphp_gd.so"
+        )
+        if (caBundle != null) {
+            cmd.addAll(
+                listOf(
+                    "-d", "openssl.cafile=${caBundle.absolutePath}",
+                    "-d", "curl.cainfo=${caBundle.absolutePath}"
+                )
             )
+        }
+        cmd.addAll(
+            listOf(
+                "-S", "$bindHost:$chosenPort",
+                "-t", docRoot.absolutePath
+            )
+        )
+        if (config.dir == "." || config.dir == "./") {
+            cmd.add(routerFile.absolutePath)
+        }
 
-            mainHandler.post {
-                val wv = webView
-                if (isLocalPageLoaded && wv != null && wv.url?.startsWith("http://127.0.0.1:") == true) {
-                    dispatchOpenGpsEvent(wv, payload)
-                } else {
-                    synchronized(pendingOpenGpsFiles) { pendingOpenGpsFiles.add(payload) }
+        val pb = ProcessBuilder(cmd).directory(docRoot)
+        pb.environment().apply {
+            put("TMPDIR", tmpDir.absolutePath)
+            put("TEMP", tmpDir.absolutePath)
+            put("TMP", tmpDir.absolutePath)
+            put("LD_LIBRARY_PATH", applicationInfo.nativeLibraryDir)
+            if (config.workers > 1) {
+                put("PHP_CLI_SERVER_WORKERS", config.workers.toString())
+            }
+        }
+        pb.redirectErrorStream(true)
+
+        val logFile = File(rootDir, "php_server.log")
+        if (config.log) {
+            runCatching { logFile.writeText("") }
+            pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile))
+        } else {
+            pb.redirectOutput(ProcessBuilder.Redirect.PIPE)
+        }
+
+        val startedAt = System.currentTimeMillis()
+        val proc = try {
+            pb.start()
+        } catch (e: Exception) {
+            sendError(rootDir, "Failed to start PHP process: ${e.message}")
+            return
+        }
+
+        phpProcess = proc
+        activePort = chosenPort
+
+        if (!config.log) {
+            startOutputDrainThread(proc)
+        }
+
+        val probeResult = waitForHttp(proc, chosenPort, config.entryFilePath, 6000L)
+        if (probeResult != null) {
+            val tail = if (config.log) {
+                readTail(logFile, 12)
+            } else {
+                lastStderrTail.joinToString("\n")
+            }
+            val msg = buildString {
+                append("PHP failed to start on port $chosenPort ($probeResult)")
+                if (tail.isNotBlank()) {
+                    append("\n")
+                    append(tail)
                 }
             }
+            sendError(rootDir, msg)
+            return
         }
-    }
 
-    private fun sanitizeFileName(name: String): String {
-        val base = name.substringAfterLast('/').substringAfterLast('\\').trim()
-        val cleaned = base.replace(Regex("[\\x00-\\x1F\\\\/:*?\"<>|]"), "_")
-        return if (cleaned.isBlank() || cleaned == "." || cleaned == "..") "incoming_file" else cleaned
-    }
-
-    private fun dispatchProcessTextEvent(view: WebView, text: String) {
-        val quoted = JSONObject.quote(text)
-        val js = """
-            (function() {
-                window.__gpsLastProcessText = $quoted;
-                var ev = new Event('gpsProcessText');
-                ev.text = $quoted;
-                window.dispatchEvent(ev);
-            })();
-        """.trimIndent()
-        view.evaluateJavascript(js, null)
-    }
-
-    private fun dispatchOpenGpsEvent(view: WebView, payload: GpsFilePayload) {
-        val quotedPath = JSONObject.quote(payload.path)
-        val quotedName = JSONObject.quote(payload.name)
-        val js = """
-            (function() {
-                var item = { path: $quotedPath, name: $quotedName, size: ${payload.size} };
-                window.__gpsLastOpenFile = item;
-                var ev = new Event('gpsOpenFile');
-                ev.path = item.path;
-                ev.name = item.name;
-                ev.size = item.size;
-                window.dispatchEvent(ev);
-            })();
-        """.trimIndent()
-        view.evaluateJavascript(js, null)
-    }
-
-    private fun updateExternalEntryPoints(hasRoot: Boolean, gpsMenu: Boolean) {
-        setComponentEnabled("dev.globalphpshell.HtmlViewerActivity", hasRoot)
-        setComponentEnabled("dev.globalphpshell.OpenGpsAlias", hasRoot)
-        setComponentEnabled("dev.globalphpshell.ProcessTextActivity", hasRoot && gpsMenu)
-    }
-
-    private fun setComponentEnabled(className: String, enabled: Boolean) {
-        runCatching {
-            val component = ComponentName(this, className)
-            val targetState = if (enabled) {
-                PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-            } else {
-                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-            }
-            if (packageManager.getComponentEnabledSetting(component) != targetState) {
-                packageManager.setComponentEnabledSetting(
-                    component,
-                    targetState,
-                    PackageManager.DONT_KILL_APP
-                )
-            }
+        val localUrl = "http://127.0.0.1:$chosenPort/${config.entry}"
+        val lanIp = if (config.lan) findLanIpv4() else null
+        val lanUrl = if (config.lan && !lanIp.isNullOrBlank()) {
+            "http://$lanIp:$chosenPort/${config.entry}"
+        } else {
+            null
         }
+        lastLanUrl = lanUrl
+        writeIpInfo(rootDir, localUrl, config.lan, lanUrl)
+        runCatching { File(rootDir, "last_error.txt").delete() }
+
+        updateNotification()
+        broadcastReady(chosenPort, config)
+        startCrashWatcher(proc, rootPath, startedAt)
     }
 
-    private fun cleanupStaleCacheFilesAsync() {
-        ioExecutor.execute {
-            val now = System.currentTimeMillis()
-            for (subDirName in listOf("camera_captures", "clipboard_media")) {
-                val dir = File(cacheDir, subDirName)
-                if (!dir.isDirectory) continue
-                dir.listFiles()?.forEach { file ->
-                    if (file.isFile && now - file.lastModified() > STALE_CACHE_AGE_MS) {
-                        runCatching { file.delete() }
+    private fun startOutputDrainThread(proc: Process) {
+        val ring = ArrayDeque<String>()
+        lastStderrTail = emptyList()
+        Thread {
+            try {
+                BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                    var line = reader.readLine()
+                    while (line != null) {
+                        synchronized(ring) {
+                            if (ring.size >= 15) ring.removeFirst()
+                            ring.addLast(line)
+                            lastStderrTail = ring.toList()
+                        }
+                        line = reader.readLine()
                     }
                 }
+            } catch (_: Exception) {
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun startCrashWatcher(proc: Process, rootPath: String, startedAt: Long) {
+        Thread {
+            val exitCode = try {
+                proc.waitFor()
+            } catch (_: InterruptedException) {
+                return@Thread
+            }
+            if (isStopping.get() || phpProcess !== proc) {
+                return@Thread
+            }
+            val livedMs = System.currentTimeMillis() - startedAt
+            if (livedMs > 15_000L) {
+                consecutiveRestarts.set(0)
+            }
+            val attempt = consecutiveRestarts.incrementAndGet()
+            if (attempt <= MAX_AUTO_RESTARTS) {
+                try {
+                    Thread.sleep(700L * attempt)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (!isStopping.get() && phpProcess === proc) {
+                    worker.execute { launchServer(rootPath, forceRestart = true) }
+                }
+            } else {
+                sendError(
+                    File(rootPath),
+                    "PHP process exited unexpectedly (code=$exitCode) after $MAX_AUTO_RESTARTS restart attempts."
+                )
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun waitForHttp(
+        proc: Process,
+        port: Int,
+        entryFilePath: String,
+        timeoutMs: Long
+    ): String? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var lastReason = "timeout"
+        while (System.currentTimeMillis() < deadline) {
+            if (isStopping.get()) return "stopping"
+            if (!proc.isAlive) {
+                val code = runCatching { proc.exitValue() }.getOrDefault(-1)
+                return "alive=false exit=$code, process_exited"
+            }
+            try {
+                Socket("127.0.0.1", port).use { sock ->
+                    sock.soTimeout = 1000
+                    val req = "GET /$entryFilePath HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+                    sock.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
+                    sock.getOutputStream().flush()
+                    val buf = ByteArray(16)
+                    val read = sock.getInputStream().read(buf)
+                    if (read > 0 && proc.isAlive) {
+                        return null
+                    }
+                    lastReason = if (!proc.isAlive) {
+                        val code = runCatching { proc.exitValue() }.getOrDefault(-1)
+                        "alive=false exit=$code, process_exited"
+                    } else {
+                        "alive=true, empty_response"
+                    }
+                }
+            } catch (e: Exception) {
+                lastReason = "alive=${proc.isAlive}, ${e.javaClass.simpleName}"
+            }
+            try {
+                Thread.sleep(120)
+            } catch (_: InterruptedException) {
+                return "interrupted"
             }
         }
+        return lastReason
     }
 
-    private fun startShellService(restart: Boolean) {
-        val svc = Intent(this, ShellService::class.java).apply {
-            action = if (restart) ShellService.ACTION_RESTART else ShellService.ACTION_START
+    private fun choosePort(requested: Int): Int {
+        if (requested in 1..65535) {
+            return requested
         }
-        ContextCompat.startForegroundService(this, svc)
+        return runCatching {
+            ServerSocket(0).use { it.localPort }
+        }.getOrDefault(8080)
     }
 
-    private fun registerShellReceiver() {
-        val filter = IntentFilter().apply {
-            addAction(ShellService.ACTION_SERVER_READY)
-            addAction(ShellService.ACTION_SERVER_ERROR)
-            addAction(ShellService.ACTION_CLOSE_APP)
+    private fun resolveDocRoot(rootDir: File, dirValue: String): File? {
+        val trimmed = dirValue.trim()
+        if (trimmed.isEmpty() || trimmed == "." || trimmed == "./") {
+            return rootDir
         }
-        ContextCompat.registerReceiver(
-            this,
-            shellReceiver,
-            filter,
-            ContextCompat.RECEIVER_NOT_EXPORTED
+        if (trimmed.startsWith("/") || trimmed.contains("..")) {
+            return null
+        }
+        val candidate = File(rootDir, trimmed).canonicalFile
+        val base = rootDir.canonicalFile
+        return if (candidate.path == base.path || candidate.path.startsWith(base.path + File.separator)) {
+            candidate
+        } else {
+            null
+        }
+    }
+
+    private fun loadOrCreateAppConfig(rootDir: File): AppConfig {
+        val iniFile = File(rootDir, "app.ini")
+        if (!iniFile.exists()) {
+            runCatching { iniFile.writeText(defaultAppIni()) }
+            return AppConfig()
+        }
+        var dir = "myapp"
+        var entry = "app.php"
+        var lan = false
+        var port = 8080
+        var workers = 4
+        var title = "MyApp"
+        var allowExternal = true
+        var log = false
+        var gpsMenu = false
+
+        val lines = runCatching { iniFile.readLines() }.getOrDefault(emptyList())
+        for (rawLine in lines) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";") || line.startsWith("[")) {
+                continue
+            }
+            val eq = line.indexOf('=')
+            if (eq <= 0) continue
+            val key = line.substring(0, eq).trim().lowercase()
+            val value = line.substring(eq + 1).trim().trim('"').trim('\'')
+            when (key) {
+                "dir" -> if (value.isNotEmpty()) dir = value
+                "entry" -> if (value.isNotEmpty()) entry = value
+                "lan" -> lan = parseBool(value, false)
+                "port" -> port = value.toIntOrNull()?.coerceIn(0, 65535) ?: 8080
+                "workers" -> workers = value.toIntOrNull()?.coerceIn(1, 16) ?: 4
+                "title" -> if (value.isNotEmpty()) title = value
+                "allow_external_links" -> allowExternal = parseBool(value, true)
+                "log" -> log = parseBool(value, false)
+                "gps_menu" -> gpsMenu = parseBool(value, false)
+            }
+        }
+        return AppConfig(
+            dir = dir,
+            entry = entry,
+            lan = lan,
+            port = port,
+            workers = workers,
+            title = title,
+            allowExternalLinks = allowExternal,
+            log = log,
+            gpsMenu = gpsMenu
         )
     }
 
-    private fun showExternalLinkConfirmDialog(uri: Uri) {
-        if (isFinishing || isDestroyed) return
-        AlertDialog.Builder(this)
-            .setTitle("Open External Link")
-            .setMessage("Open in default browser?\n\n$uri")
-            .setPositiveButton("Open") { _, _ ->
-                openInDefaultBrowser(uri)
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+    private fun parseBool(value: String, fallback: Boolean): Boolean {
+        return when (value.lowercase()) {
+            "true", "1", "yes", "on" -> true
+            "false", "0", "no", "off" -> false
+            else -> fallback
+        }
     }
 
-    private fun openInDefaultBrowser(uri: Uri) {
-        val viewIntent = Intent(Intent.ACTION_VIEW, uri).apply {
-            addCategory(Intent.CATEGORY_BROWSABLE)
+    private fun defaultAppIni(): String {
+        return """
+            [app]
+            dir = myapp
+            entry = app.php
+            lan = false
+            port = 8080
+            workers = 4
+            title = MyApp
+            allow_external_links = true
+            log = false
+            gps_menu = false
+        """.trimIndent() + "\n"
+    }
+
+    private fun ensureUserPhpIni(rootDir: File, tmpDir: File): File {
+        val target = File(rootDir, "php.ini")
+        if (!target.exists()) {
+            val template = runCatching {
+                assets.open("php.ini").bufferedReader().use { it.readText() }
+            }.getOrElse {
+                """
+                upload_max_filesize = 64M
+                post_max_size = 64M
+                memory_limit = 256M
+                date.timezone = Europe/Moscow
+                sys_temp_dir = "__TMP_DIR__"
+                upload_tmp_dir = "__TMP_DIR__"
+                session.save_path = "__TMP_DIR__"
+                display_errors = Off
+                display_startup_errors = Off
+                log_errors = On
+                error_log = "__TMP_DIR__/php_errors.log"
+                opcache.enable = 0
+                opcache.enable_cli = 0
+                """.trimIndent() + "\n"
+            }
+            val rendered = template.replace("__TMP_DIR__", tmpDir.absolutePath)
+            runCatching { target.writeText(rendered) }
         }
-        val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")).apply {
-            addCategory(Intent.CATEGORY_BROWSABLE)
+        return target
+    }
+
+    private fun ensureRouterScript(tmpDir: File): File {
+        val out = File(tmpDir, "router.php")
+        val content = runCatching {
+            assets.open("router.php").bufferedReader().use { it.readText() }
+        }.getOrElse {
+            """
+            <?php
+            ${'$'}path = parse_url(${'$'}_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
+            ${'$'}base = strtolower(basename(${'$'}path));
+            if (in_array(${'$'}base, ['app.ini', 'php.ini', 'router.php'], true) || strpos(${'$'}path, '..') !== false) {
+                http_response_code(403);
+                exit('Forbidden');
+            }
+            return false;
+            """.trimIndent() + "\n"
         }
-        val defaultBrowser = packageManager.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY)
-        val pkg = defaultBrowser?.activityInfo?.packageName
-        if (!pkg.isNullOrBlank() && pkg != packageName && pkg != "android") {
-            viewIntent.setPackage(pkg)
+        runCatching { out.writeText(content) }
+        return out
+    }
+
+    private fun ensureCaBundle(tmpDir: File): File? {
+        val out = File(tmpDir, "cert.pem")
+        if (out.isFile && out.length() > 0L) {
+            return out
+        }
+        return runCatching {
+            assets.open("cert.pem").use { input ->
+                out.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            if (out.isFile && out.length() > 0L) out else null
+        }.getOrNull()
+    }
+
+    private fun writeIpInfo(rootDir: File, localUrl: String, lanEnabled: Boolean, lanUrl: String?) {
+        val secondLine = when {
+            !lanEnabled -> "LAN disabled"
+            !lanUrl.isNullOrBlank() -> lanUrl
+            else -> "LAN unavailable"
         }
         runCatching {
-            startActivity(viewIntent)
-        }.onFailure {
-            runCatching {
-                startActivity(
-                    Intent(Intent.ACTION_VIEW, uri).apply {
-                        addCategory(Intent.CATEGORY_BROWSABLE)
-                    }
-                )
-            }
+            File(rootDir, "ip.info").writeText("$localUrl\n$secondLine\n")
         }
     }
 
-    private fun showInlineError(message: String) {
-        val escaped = message
-            .replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-        val html = """
-            <!doctype html>
-            <html>
-            <head>
-              <meta charset="utf-8">
-              <meta name="viewport" content="width=device-width, initial-scale=1">
-              <title>Server Error</title>
-            </head>
-            <body style="font-family:sans-serif;padding:16px;line-height:1.45;">
-              <h2 style="margin-top:0;">Server Error</h2>
-              <pre style="white-space:pre-wrap;word-break:break-word;">$escaped</pre>
-            </body>
-            </html>
-        """.trimIndent()
-        ensureBaseWebView().loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
-    }
-
-    private fun resolveUriDisplayName(uri: Uri): String {
-        if (uri.scheme.equals("content", ignoreCase = true)) {
-            val queried = runCatching {
-                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) c.getString(0) else null
-                }
-            }.getOrNull()
-            if (!queried.isNullOrBlank()) return queried
-        }
-        return uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: ""
-    }
-
-    private fun ensureDefaultProjectScaffold(): Boolean {
+    private fun findLanIpv4(): String? {
         return runCatching {
-            val workspace = ShellService.getWorkspaceDir(this)
-            val myAppDir = File(workspace, "myapp")
-            if (!myAppDir.exists() && !myAppDir.mkdirs()) {
-                return false
-            }
-            if (!myAppDir.isDirectory) return false
-
-            val appPhp = File(myAppDir, "app.php")
-            if (!appPhp.exists()) {
-                val defaultContent = runCatching {
-                    assets.open("app.php").bufferedReader(Charsets.UTF_8).use { it.readText() }
-                }.getOrElse {
-                    "<?php\necho 'PHP ' . PHP_VERSION . ' is working';\n"
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            while (interfaces.hasMoreElements()) {
+                val nif = interfaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress
+                        if (!ip.isNullOrBlank()) return ip
+                    }
                 }
-                appPhp.writeText(defaultContent, Charsets.UTF_8)
             }
-            true
-        }.getOrDefault(false)
+            null
+        }.getOrNull()
+    }
+
+    private fun readTail(file: File, maxLines: Int): String {
+        if (!file.isFile) return ""
+        return runCatching {
+            file.readLines().filter { it.isNotBlank() }.takeLast(maxLines).joinToString("\n")
+        }.getOrDefault("")
+    }
+
+    private fun stopPhpProcess() {
+        val proc = phpProcess
+        phpProcess = null
+        if (proc != null) {
+            val masterPid = extractPid(proc)
+            val childPids = if (masterPid > 0) findChildPids(masterPid) else emptyList()
+
+            runCatching { proc.destroy() }
+            val start = System.currentTimeMillis()
+            while (proc.isAlive && System.currentTimeMillis() - start < 900) {
+                try {
+                    Thread.sleep(50)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+            if (proc.isAlive) {
+                runCatching { proc.destroyForcibly() }
+            }
+
+            // Terminate any forked PHP_CLI_SERVER_WORKERS children so the port is freed immediately
+            for (pid in childPids) {
+                runCatching { android.os.Process.killProcess(pid) }
+            }
+            if (masterPid > 0) {
+                for (pid in findChildPids(masterPid)) {
+                    runCatching { android.os.Process.killProcess(pid) }
+                }
+            }
+        }
+    }
+
+    private fun extractPid(proc: Process): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { return proc.pid().toInt() }
+        }
+        return runCatching {
+            val field = proc.javaClass.getDeclaredField("pid")
+            field.isAccessible = true
+            field.getInt(proc)
+        }.getOrDefault(-1)
+    }
+
+    private fun findChildPids(parentPid: Int): List<Int> {
+        val result = mutableListOf<Int>()
+        val procDir = File("/proc")
+        val entries = procDir.listFiles() ?: return result
+        for (entry in entries) {
+            val pid = entry.name.toIntOrNull() ?: continue
+            if (pid == parentPid) continue
+            val stat = runCatching { File(entry, "stat").readText() }.getOrNull() ?: continue
+            val rparen = stat.lastIndexOf(')')
+            if (rparen <= 0 || rparen + 2 >= stat.length) continue
+            val fields = stat.substring(rparen + 2).trim().split(' ')
+            val ppid = fields.getOrNull(1)?.toIntOrNull() ?: continue
+            if (ppid == parentPid) {
+                result.add(pid)
+            }
+        }
+        return result
+    }
+
+    private fun toggleWakeLock() {
+        if (wakeLockHeld) {
+            releaseWakeLock()
+        } else {
+            acquireWakeLock()
+            requestBatteryOptimizationExemption()
+        }
+    }
+
+    private fun acquireWakeLock() {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        if (wakeLock == null) {
+            wakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "GlobalPhpShell::ServerWakeLock"
+            ).apply {
+                setReferenceCounted(false)
+            }
+        }
+        if (wakeLock?.isHeld != true) {
+            runCatching { wakeLock?.acquire() }
+        }
+        wakeLockHeld = (wakeLock?.isHeld == true)
+        if (wakeLockHeld && currentLanEnabled) {
+            acquireWifiLock()
+        }
+    }
+
+    private fun acquireWifiLock() {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+        if (wifiLock == null) {
+            @Suppress("DEPRECATION")
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "GlobalPhpShell::ServerWifiLock").apply {
+                setReferenceCounted(false)
+            }
+        }
+        if (wifiLock?.isHeld != true) {
+            runCatching { wifiLock?.acquire() }
+        }
+    }
+
+    private fun releaseWifiLock() {
+        runCatching {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        }
+        wakeLockHeld = false
+        releaseWifiLock()
+    }
+
+    private fun requestBatteryOptimizationExemption() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        if (pm.isIgnoringBatteryOptimizations(packageName)) return
+        runCatching {
+            val req = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(req)
+        }
+    }
+
+    private fun shutdownAndExit() {
+        isStopping.set(true)
+        stopPhpProcess()
+        releaseWakeLock()
+        sendBroadcast(Intent(ACTION_CLOSE_APP).setPackage(packageName))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        stopSelf()
+    }
+
+    private fun broadcastReady(port: Int, config: AppConfig) {
+        val intent = Intent(ACTION_SERVER_READY)
+            .setPackage(packageName)
+            .putExtra(EXTRA_PORT, port)
+            .putExtra("entry", config.entry)
+            .putExtra("title", config.title)
+            .putExtra(EXTRA_ALLOW_EXTERNAL_LINKS, config.allowExternalLinks)
+            .putExtra(EXTRA_GPS_MENU, config.gpsMenu)
+        sendBroadcast(intent)
+    }
+
+    private fun sendError(rootDir: File, message: String) {
+        runCatching { File(rootDir, "last_error.txt").writeText(message + "\n") }
+        val lastLine = message.lineSequence().map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: message
+        updateNotification(overrideSubtitle = lastLine)
+        sendBroadcast(
+            Intent(ACTION_SERVER_ERROR)
+                .setPackage(packageName)
+                .putExtra(EXTRA_ERROR, message)
+        )
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Global PHP Server",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Controls for the embedded local PHP server"
+                setShowBadge(false)
+            }
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.createNotificationChannel(channel)
+        }
+    }
+
+    private fun updateNotification(overrideSubtitle: String? = null) {
+        if (isStopping.get()) return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val title = activeConfig?.title?.takeIf { it.isNotBlank() } ?: "MyApp"
+        nm.notify(NOTIFICATION_ID, buildNotification(title, overrideSubtitle))
+    }
+
+    private fun buildNotification(appTitle: String, overrideSubtitle: String? = null): Notification {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val contentPi = PendingIntent.getActivity(
+            this,
+            1,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val exitIntent = Intent(this, ShellService::class.java).setAction(ACTION_EXIT)
+        val exitPi = PendingIntent.getService(
+            this,
+            2,
+            exitIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val wakeIntent = Intent(this, ShellService::class.java).setAction(ACTION_TOGGLE_WAKELOCK)
+        val wakePi = PendingIntent.getService(
+            this,
+            3,
+            wakeIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val restoreIntent = Intent(this, ShellService::class.java).setAction(ACTION_RESTORE_NOTIFICATION)
+        val deletePi = PendingIntent.getService(
+            this,
+            4,
+            restoreIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val wakeLabel = if (wakeLockHeld) "Release wakelock" else "Acquire wakelock"
+        val subtitle = overrideSubtitle ?: buildString {
+            val lan = lastLanUrl
+            if (!lan.isNullOrBlank()) {
+                append(lan)
+            } else {
+                append(appTitle)
+            }
+            if (wakeLockHeld) {
+                append(" (wake lock held)")
+            }
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+            .setContentTitle(appTitle)
+            .setContentText(subtitle)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(subtitle))
+            .setContentIntent(contentPi)
+            .setDeleteIntent(deletePi)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .addAction(0, "Exit", exitPi)
+            .addAction(0, wakeLabel, wakePi)
+            .build()
+    }
+
+    companion object {
+        const val ACTION_START = "dev.globalphpshell.ACTION_START"
+        const val ACTION_RESTART = "dev.globalphpshell.ACTION_RESTART"
+        const val ACTION_STOP = "dev.globalphpshell.ACTION_STOP"
+        const val ACTION_EXIT = "dev.globalphpshell.ACTION_EXIT"
+        const val ACTION_TOGGLE_WAKELOCK = "dev.globalphpshell.ACTION_TOGGLE_WAKELOCK"
+        const val ACTION_RESTORE_NOTIFICATION = "dev.globalphpshell.ACTION_RESTORE_NOTIFICATION"
+
+        const val ACTION_SERVER_READY = "dev.globalphpshell.ACTION_SERVER_READY"
+        const val ACTION_SERVER_ERROR = "dev.globalphpshell.ACTION_SERVER_ERROR"
+        const val ACTION_CLOSE_APP = "dev.globalphpshell.ACTION_CLOSE_APP"
+
+        const val EXTRA_PORT = "extra_port"
+        const val EXTRA_ERROR = "extra_error"
+        const val EXTRA_SHORTCUT_ACTION = "extra_shortcut_action"
+        const val EXTRA_ALLOW_EXTERNAL_LINKS = "extra_allow_external_links"
+        const val EXTRA_GPS_MENU = "extra_gps_menu"
+
+        private const val CHANNEL_ID = "global_php_shell_channel"
+        private const val NOTIFICATION_ID = 1001
+        private const val MAX_AUTO_RESTARTS = 3
+        private const val PREFS_NAME = "global_php_shell_prefs"
+        private const val KEY_WORKSPACE_INITIALIZED = "workspace_initialized"
+
+        fun getWorkspaceDir(context: Context): File {
+            return File(context.filesDir, "workspace").apply { mkdirs() }
+        }
+
+        fun getSavedRootPath(context: Context): String {
+            return getWorkspaceDir(context).absolutePath
+        }
+
+        fun isWorkspaceInitialized(context: Context): Boolean {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (prefs.getBoolean(KEY_WORKSPACE_INITIALIZED, false)) {
+                return true
+            }
+            val ws = getWorkspaceDir(context)
+            val hasFiles = ws.listFiles()?.isNotEmpty() == true
+            if (hasFiles) {
+                setWorkspaceInitialized(context, true)
+            }
+            return hasFiles
+        }
+
+        fun setWorkspaceInitialized(context: Context, initialized: Boolean) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_WORKSPACE_INITIALIZED, initialized)
+                .apply()
+        }
     }
 }
