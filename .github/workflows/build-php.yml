@@ -28,7 +28,7 @@ env:
   CURL_VER: '8.11.0'
   LIBZIP_VER: '1.11.2'
 
-jobs:
+fobs:
   php:
     runs-on: ubuntu-latest
     steps:
@@ -83,44 +83,44 @@ jobs:
           cd "${GITHUB_WORKSPACE}/src"
 
           # 1. zlib
-          curl -fSL "https://github.com{ZLIB_VER}/zlib-${ZLIB_VER}.tar.gz" | tar -xz
+          curl -fSL "https://github.com/madler/zlib/releases/download/v${ZLIB_VER}/zlib-${ZLIB_VER}.tar.gz" | tar -xz
           (cd "zlib-${ZLIB_VER}" && CHOST=aarch64-linux-android ./configure --prefix="${PREFIX}" --static && make -j$(nproc) && make install)
 
           # 2. libiconv (required for iconv and libxml2)
-          curl -fSL "https://gnu.org{ICONV_VER}.tar.gz" | tar -xz
+          curl -fSL "https://ftp.gnu.org/pub/gnu/libiconv/libiconv-${ICONV_VER}.tar.gz" | tar -xz
           (cd "libiconv-${ICONV_VER}" && \
             ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared && \
             make -j$(nproc) && make install)
 
           # 3. libxml2 (required for DOM, SimpleXML, XML, XMLReader, XMLWriter)
           XML2_MINOR=$(echo "${XML2_VER}" | cut -d. -f1,2)
-          curl -fSL "https://gnome.org{XML2_MINOR}/libxml2-${XML2_VER}.tar.xz" | tar -xJ
+          curl -fSL "https://download.gnome.org/sources/libxml2/${XML2_MINOR}/libxml2-${XML2_VER}.tar.xz" | tar -xJ
           (cd "libxml2-${XML2_VER}" && \
             ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared \
             --with-zlib="${PREFIX}" --with-iconv="${PREFIX}" --without-python --without-lzma && \
             make -j$(nproc) && make install)
 
           # 4. Oniguruma (required for mbstring regex support)
-          curl -fSL "https://github.com{ONIG_VER}/onig-${ONIG_VER}.tar.gz" | tar -xz
+          curl -fSL "https://github.com/kkos/oniguruma/releases/download/v${ONIG_VER}/onig-${ONIG_VER}.tar.gz" | tar -xz
           (cd "onig-${ONIG_VER}" && \
             ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared && \
             make -j$(nproc) && make install)
 
           # 5. SQLite3 (with FTS5, RTree, and column metadata enabled)
-          curl -fSL "https://sqlite.org{SQLITE_VER}.tar.gz" | tar -xz
+          curl -fSL "https://www.sqlite.org/2024/sqlite-autoconf-${SQLITE_VER}.tar.gz" | tar -xz
           (cd "sqlite-autoconf-${SQLITE_VER}" && \
             CFLAGS="${CFLAGS} -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_COLUMN_METADATA" \
             ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared && \
             make -j$(nproc) && make install)
 
           # 6. libpng (for GD)
-          curl -fSL "https://sourceforge.net{PNG_VER}/libpng-${PNG_VER}.tar.xz/download" | tar -xJ
+          curl -fSL "https://downloads.sourceforge.net/project/libpng/libpng16/${PNG_VER}/libpng-${PNG_VER}.tar.xz" | tar -xJ
           (cd "libpng-${PNG_VER}" && \
             ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared --with-zlib-prefix="${PREFIX}" && \
             make -j$(nproc) && make install)
 
           # 7. libjpeg-turbo (for GD)
-          curl -fSL "https://github.com{JPEG_VER}/libjpeg-turbo-${JPEG_VER}.tar.gz" | tar -xz
+          curl -fSL "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/${JPEG_VER}/libjpeg-turbo-${JPEG_VER}.tar.gz" | tar -xz
           cmake -S "libjpeg-turbo-${JPEG_VER}" -B build-jpeg -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-${API_LEVEL} \
@@ -128,34 +128,34 @@ jobs:
           cmake --build build-jpeg -j$(nproc) && cmake --install build-jpeg
 
           # 8. libwebp (for GD WebP image support)
-          curl -fSL "https://googleapis.com{WEBP_VER}.tar.gz" | tar -xz
+          curl -fSL "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-${WEBP_VER}.tar.gz" | tar -xz
           (cd "libwebp-${WEBP_VER}" && \
             ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared && \
             make -j$(nproc) && make install)
 
           # 9. FreeType (for GD TrueType font rendering)
-          curl -fSL "https://gnu.org{FREETYPE_VER}.tar.xz" | tar -xJ
+          curl -fSL "https://download.savannah.gnu.org/releases/freetype/freetype-${FREETYPE_VER}.tar.xz" | tar -xJ
           (cd "freetype-${FREETYPE_VER}" && \
             ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared \
             --with-zlib=yes --with-png=yes --with-harfbuzz=no --with-brotli=no --with-bzip2=no && \
             make -j$(nproc) && make install)
 
           # 10. OpenSSL
-          curl -fSL "https://github.com{OPENSSL_VER}/openssl-${OPENSSL_VER}.tar.gz" | tar -xz
+          curl -fSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VER}/openssl-${OPENSSL_VER}.tar.gz" | tar -xz
           (cd "openssl-${OPENSSL_VER}" && \
             ANDROID_NDK_ROOT="${NDK_DIR}" PATH="${TOOLCHAIN}/bin:${PATH}" \
             ./Configure android-arm64 -D__ANDROID_API__=${API_LEVEL} --prefix="${PREFIX}" --openssldir="${PREFIX}/ssl" no-shared no-tests && \
             make -j$(nproc) && make install_sw)
 
           # 11. cURL
-          curl -fSL "https://curl.se{CURL_VER}.tar.xz" | tar -xJ
+          curl -fSL "https://curl.se/download/curl-${CURL_VER}.tar.xz" | tar -xJ
           (cd "curl-${CURL_VER}" && \
             ./configure --host=aarch64-linux-android --prefix="${PREFIX}" --enable-static --disable-shared \
             --with-openssl="${PREFIX}" --with-zlib="${PREFIX}" --without-libpsl --disable-ldap && \
             make -j$(nproc) && make install)
 
           # 12. libzip
-          curl -fSL "https://libzip.org{LIBZIP_VER}.tar.xz" | tar -xJ
+          curl -fSL "https://libzip.org/download/libzip-${LIBZIP_VER}.tar.xz" | tar -xJ
           cmake -S "libzip-${LIBZIP_VER}" -B build-zip -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-${API_LEVEL} \
@@ -167,7 +167,7 @@ jobs:
       - name: Compile standalone PHP CLI (libphp.so) with 16 KB alignment
         run: |
           cd "${GITHUB_WORKSPACE}/src"
-          curl -fSL "https://php.net{PHP_VER}.tar.xz" | tar -xJ
+          curl -fSL "https://www.php.net/distributions/php-${PHP_VER}.tar.xz" | tar -xJ
           cd "php-${PHP_VER}"
 
           # Cross-compilation cache hints for Android Bionic
