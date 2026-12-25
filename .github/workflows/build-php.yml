@@ -28,7 +28,7 @@ env:
   CURL_VER: '8.11.0'
   LIBZIP_VER: '1.11.2'
 
-fobs:
+jobs:
   php:
     runs-on: ubuntu-latest
     steps:
