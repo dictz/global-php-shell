@@ -57,7 +57,7 @@ class ShellService : Service() {
         val entry: String = "app.php",
         val lan: Boolean = false,
         val port: Int = 8080,
-        val workers: Int = 4,
+        val workers: Int = 1,
         val title: String = "MyApp",
         val allowExternalLinks: Boolean = true,
         val log: Boolean = false,
@@ -427,7 +427,7 @@ class ShellService : Service() {
         var entry = "app.php"
         var lan = false
         var port = 8080
-        var workers = 4
+        var workers = 1
         var title = "MyApp"
         var allowExternal = true
         var log = false
@@ -448,7 +448,7 @@ class ShellService : Service() {
                 "entry" -> if (value.isNotEmpty()) entry = value
                 "lan" -> lan = parseBool(value, false)
                 "port" -> port = value.toIntOrNull()?.coerceIn(0, 65535) ?: 8080
-                "workers" -> workers = value.toIntOrNull()?.coerceIn(1, 16) ?: 4
+                "workers" -> workers = value.toIntOrNull()?.coerceIn(1, 16) ?: 1
                 "title" -> if (value.isNotEmpty()) title = value
                 "allow_external_links" -> allowExternal = parseBool(value, true)
                 "log" -> log = parseBool(value, false)
@@ -483,7 +483,7 @@ class ShellService : Service() {
             entry = app.php
             lan = false
             port = 8080
-            workers = 4
+            workers = 1
             title = MyApp
             allow_external_links = true
             log = false
