@@ -18,18 +18,30 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download native Android PHP bundle from php-arm64 release
+      - name: Download standalone 16 KB Android PHP binary
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p app/src/main/jniLibs/arm64-v8a
-          if gh release download php-arm64 --pattern "php-arm64-libs.tar.gz" --dir /tmp --clobber; then
-            tar -xzf /tmp/php-arm64-libs.tar.gz -C app/src/main/jniLibs/arm64-v8a
-            rm -f /tmp/php-arm64-libs.tar.gz
-          else
-            gh release download php-arm64 --pattern "libphp.so" --dir app/src/main/jniLibs/arm64-v8a --clobber
+          JNI_DIR="app/src/main/jniLibs/arm64-v8a"
+          rm -rf "${JNI_DIR}"
+          mkdir -p "${JNI_DIR}"
+          gh release download php-arm64 --pattern "libphp.so" --dir "${JNI_DIR}" --clobber
+          chmod +x "${JNI_DIR}/libphp.so"
+
+      - name: Verify 16 KB page alignment of libphp.so
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          READELF=$(find "${SDK_ROOT}/ndk" -name "llvm-readelf" -type f | sort -V | tail -n 1)
+          BIN="app/src/main/jniLibs/arm64-v8a/libphp.so"
+
+          echo "=== ELF Program Headers (LOAD segments) ==="
+          "${READELF}" -l "${BIN}" | grep -A 1 "LOAD"
+
+          if ! "${READELF}" -l "${BIN}" | grep -A 1 "LOAD" | grep -q "0x4000"; then
+            echo "ERROR: libphp.so is NOT 16 KB aligned! Make sure Build PHP arm64 ran with NDK."
+            exit 1
           fi
-          chmod +x app/src/main/jniLibs/arm64-v8a/libphp.so
+          echo "OK: libphp.so is 16 KB aligned."
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -66,8 +78,10 @@ jobs:
               -Pandroid.injected.signing.key.alias="${KEY_ALIAS}" \
               -Pandroid.injected.signing.key.password="${KEY_PASSWORD}"
             rm -f /tmp/release.jks
+            echo "BUILD_TYPE=release" >> "$GITHUB_ENV"
           else
             gradle assembleDebug --stacktrace
+            echo "BUILD_TYPE=debug" >> "$GITHUB_ENV"
           fi
 
       - name: Upload APK artifact
@@ -93,7 +107,7 @@ jobs:
           git tag -f "${TAG}" "${GITHUB_SHA}"
           git push -f origin "${TAG}"
 
-          NOTES="Automated APK build (run #${{ github.run_number }}, commit ${GITHUB_SHA::7})."
+          NOTES="Automated APK build (${{ env.BUILD_TYPE }}, run #${{ github.run_number }}, commit ${GITHUB_SHA::7})."
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "/tmp/${TARGET_NAME}" --clobber
             gh release edit "${TAG}" --notes "${NOTES}"
